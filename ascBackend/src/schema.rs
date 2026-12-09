@@ -241,10 +241,12 @@ table! {
         cs -> Float8,
         od -> Float8,
         hp -> Float8,
-        #[sql_name = "selectedMods"]
-        selected_mods -> Nullable<Varchar>,
+        #[sql_name = "modGroup"]
+        mod_group -> Nullable<Varchar>,
         #[sql_name = "modPosition"]
         mod_position -> Nullable<Int4>,
+        #[sql_name = "modRawJson"]
+        mod_raw_json -> diesel::sql_types::Jsonb,
         comment -> Nullable<Varchar>,
         #[sql_name = "selectedBy"]
         selected_by -> Varchar,

@@ -136,11 +136,42 @@ pub struct ModSettings<'a> {
     pub mods: &'a str,
     pub custom_mod_name: Option<&'a str>,
     pub custom_dt_rate: Option<f64>,
+    /// mod 选择器输出的 RefMod[]；提供时从这里取 bits / 倍率，不再依赖 mods 字符串。
+    pub mods_raw: Option<&'a Value>,
 }
 
 /// mods 字符串 → rosu-pp 参数：(legacy bits, clock_rate)。
 /// DT 不进 bits（难度上 DT 等价于 1.5x clock_rate），自定义倍率通过 clock_rate 实现。
 fn mods_to_bits_and_rate(s: &ModSettings) -> (u32, f64) {
+    // mod 选择器数组优先：每个 mod 的 settings 直接决定倍率 / 难度位。
+    if let Some(arr) = s.mods_raw.and_then(Value::as_array) {
+        let mut bits = 0u32;
+        let mut rate = 1.0f64;
+        for entry in arr {
+            let acronym = match entry.get("acronym").and_then(Value::as_str) {
+                Some(a) => a.to_uppercase(),
+                None => continue,
+            };
+            let setting = |k: &str| {
+                entry
+                    .get("settings")
+                    .and_then(|v| v.get(k))
+                    .and_then(Value::as_f64)
+            };
+            match acronym.as_str() {
+                "HR" => bits |= 16,
+                "HD" => bits |= 8,
+                "EZ" => bits |= 2,
+                "FL" => bits |= 1024,
+                "DT" => rate = setting("speed_change").unwrap_or(1.5),
+                "HT" => rate = setting("speed_change").unwrap_or(0.75),
+                // DA 等 lazer mod 不影响难度计算
+                _ => {}
+            }
+        }
+        return (bits, rate);
+    }
+
     let mut bits = 0u32;
     let mut rate = 1.0f64;
     if !s.mods.is_empty() && !s.mods.eq_ignore_ascii_case("NM") {
@@ -178,6 +209,39 @@ fn mods_to_bits_and_rate(s: &ModSettings) -> (u32, f64) {
 
 // ============ rosu-pp 难度计算 ============
 
+/// 把 DA（Difficulty Adjust）参数覆盖写回 .osu 文本，让 rosu-pp 按自定义 CS/AR/OD/HP 算难度。
+fn apply_da_to_osu(content: &str, da: &Value) -> String {
+    let overrides = [
+        ("circle_size", "CircleSize"),
+        ("approach_rate", "ApproachRate"),
+        ("overall_difficulty", "OverallDifficulty"),
+        ("drain_rate", "HPDrainRate"),
+    ];
+    let mut lines: Vec<String> = Vec::with_capacity(content.lines().count());
+    let mut done = [false; 4];
+    for line in content.lines() {
+        let mut out = line.to_string();
+        for (i, (key, field)) in overrides.iter().enumerate() {
+            if !done[i] && line.starts_with(&format!("{field}:")) {
+                if let Some(v) = da.get(key).and_then(Value::as_f64) {
+                    out = format!("{field}:{v}");
+                }
+                done[i] = true;
+            }
+        }
+        lines.push(out);
+    }
+    // .osu 里缺字段时补在末尾
+    for (i, (key, field)) in overrides.iter().enumerate() {
+        if !done[i] {
+            if let Some(v) = da.get(key).and_then(Value::as_f64) {
+                lines.push(format!("{field}:{v}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 /// 使用 rosu-pp（osu!lazer 难度算法的 Rust 移植）计算谱面难度。
 /// 返回与旧 OsuNodeHelper 相同结构的 JSON。
 pub async fn calculate_difficulty(
@@ -207,6 +271,21 @@ pub async fn calculate_difficulty(
             String::from_utf8_lossy(&bytes).to_string()
         }
     };
+
+    // DA 覆盖：把自定义 CS/AR/OD/HP 写回 .osu 后再算，星级也会随之变化
+    let content = settings
+        .mods_raw
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|m| {
+                m.get("acronym")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| a.eq_ignore_ascii_case("DA"))
+            })
+        })
+        .and_then(|m| m.get("settings"))
+        .map(|da| apply_da_to_osu(&content, da))
+        .unwrap_or(content);
 
     // 2. rosu-pp 解析谱面
     let map = rosu_pp::Beatmap::from_bytes(content.as_bytes())
@@ -286,16 +365,12 @@ pub fn build_mod_stats(
             .max(da(da_k).unwrap_or(0.0))
             .max(fallback)
     };
-    // 原版逻辑：fullResult?.x || customDASettings?.x || 0
+    // DA 显式覆盖优先（approach_rate / circle_size / overall_difficulty / drain_rate）
     let pick = |k: &str, da_k: &str| -> Value {
-        let fr = g(full_result, k);
-        if fr.as_f64().unwrap_or(0.0) != 0.0 {
-            return fr;
-        }
         if let Some(v) = da(da_k) {
             return json!(v);
         }
-        json!(0)
+        g(full_result, k)
     };
 
     let star_rating = full_result
@@ -363,10 +438,10 @@ pub fn build_mod_stats(
     };
 
     let mut stats = json!({
-        "ar": pick("ar", "ar"),
-        "cs": pick("cs", "cs"),
-        "od": pick("od", "od"),
-        "hp": pick("hp", "hp"),
+        "ar": pick("ar", "approach_rate"),
+        "cs": pick("cs", "circle_size"),
+        "od": pick("od", "overall_difficulty"),
+        "hp": pick("hp", "drain_rate"),
         "starRating": star_rating,
         "bpm": bpm_val,
         "totalLength": total_length_val,

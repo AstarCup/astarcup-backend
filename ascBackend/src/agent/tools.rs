@@ -169,7 +169,7 @@ async fn load_pool(ctx: &ToolCtx<'_>) -> Result<Vec<Value>, String> {
             .filter(map_selections::season.eq(season))
             .filter(map_selections::category.eq(category))
             .filter(map_selections::approved.eq(true))
-            .order((map_selections::selected_mods, map_selections::mod_position))
+            .order((map_selections::mod_group, map_selections::mod_position))
             .load::<MapSelection>(conn)
             .map_err(crate::error::AppError::from)
     })
@@ -179,39 +179,45 @@ async fn load_pool(ctx: &ToolCtx<'_>) -> Result<Vec<Value>, String> {
 }
 
 fn slot_label(map: &Value) -> String {
-    let mods = map["selectedMods"].as_str().unwrap_or("NM").to_uppercase();
+    let mods = map["modGroup"].as_str().unwrap_or("NM").to_uppercase();
     let pos = map["modPosition"].as_i64().unwrap_or(0);
     format!("{mods}{pos}")
 }
 
 /// 从图池条目构造 required/allowed mods（含赛事 AD/DF 规则）
 fn build_mods(map: &Value) -> (Vec<Value>, Vec<Value>) {
-    let mods_raw = map["selectedMods"].as_str().unwrap_or("NM").to_uppercase();
-    let dt_rate = map["customDTRate"].as_f64();
-    let mut required: Vec<Value> = Vec::new();
+    // required mods 直接来自 modRawJson（osu! 标准 mod 数组）
+    let mut required: Vec<Value> = map["modRawJson"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let acronym = m.get("acronym")?.as_str()?.to_uppercase();
+                    if acronym == "NM" || acronym == "TB" {
+                        return None;
+                    }
+                    Some(match m.get("settings") {
+                        Some(s) => json!({ "acronym": acronym, "settings": s }),
+                        None => json!({ "acronym": acronym }),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut allowed: Vec<Value> = Vec::new();
-    for token in mods_raw
+    let free_mod = map["modGroup"]
+        .as_str()
+        .unwrap_or("")
+        .to_uppercase()
         .split('+')
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        match token {
-            "NM" | "TB" => {}
-            "FM" => {
-                for m in [
-                    "EZ", "NF", "HT", "DC", "HD", "HR", "SD", "PF", "DT", "NC", "FL", "TD", "SO",
-                    "MR", "RD",
-                ] {
-                    allowed.push(json!({"acronym": m}));
-                }
-            }
-            "DT" => match dt_rate {
-                Some(rate) => {
-                    required.push(json!({"acronym": "DT", "settings": {"speed_change": rate}}))
-                }
-                None => required.push(json!({"acronym": "DT"})),
-            },
-            other => required.push(json!({"acronym": other})),
+        .any(|s| s.trim() == "FM");
+    if free_mod {
+        for m in [
+            "EZ", "NF", "HT", "DC", "HD", "HR", "SD", "PF", "DT", "NC", "FL", "TD", "SO", "MR",
+            "RD",
+        ] {
+            allowed.push(json!({"acronym": m}));
         }
     }
     // 赛事规则：HD 图附带 Deflate(start_size=1)，其他图附带 Approach Different(style=0)

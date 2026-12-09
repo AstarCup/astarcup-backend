@@ -810,7 +810,7 @@ async fn bot_mappool(
     let mut count = 0usize;
     for m in &rows {
         let category_value = m.category.clone().unwrap_or_else(|| "unknown".to_string());
-        let mod_name = MapSelection::base_mod(m.selected_mods.as_deref().unwrap_or("NM"));
+        let mod_name = MapSelection::base_mod(m.mod_group.as_deref().unwrap_or("NM"));
         let map = json!({
             "category": category_value,
             "categoryLabel": category_label(&category_value),

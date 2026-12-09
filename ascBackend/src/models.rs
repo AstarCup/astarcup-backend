@@ -397,8 +397,9 @@ pub struct MapSelection {
     pub cs: f64,
     pub od: f64,
     pub hp: f64,
-    pub selected_mods: Option<String>,
+    pub mod_group: Option<String>,
     pub mod_position: Option<i32>,
+    pub mod_raw_json: Value,
     pub comment: Option<String>,
     pub selected_by: String,
     pub selected_at: NaiveDateTime,
@@ -415,21 +416,23 @@ pub struct MapSelection {
 }
 
 impl MapSelection {
-    /// 输出与前端兼容：selectedMods 若为 JSON 编码则拆出 customDTRate / customModName
+    /// mod 组字符串 → osu! 标准 mod 数组（RefMod[]，参照 OsuModsEntries.json）。
+    /// LZ 的实际 lazer mod 由 modRawJson 指定，这里不预置。
+    pub fn mods_to_raw(mods: &str) -> Value {
+        let mut arr: Vec<Value> = Vec::new();
+        for token in mods.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+            let upper = token.to_uppercase();
+            if upper == "NM" || upper == "TB" || upper == "FM" || upper == "LZ" {
+                continue;
+            }
+            arr.push(json!({ "acronym": upper }));
+        }
+        Value::Array(arr)
+    }
+
     pub fn to_json(&self, selected_by_user: Option<(&str, &str)>) -> Value {
-        let mods_raw = self.selected_mods.clone().unwrap_or_default();
-        let (mods, custom_dt_rate, custom_mod_name) = match serde_json::from_str::<Value>(&mods_raw)
-        {
-            Ok(obj) if obj.is_object() => (
-                obj.get("mod")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or(&mods_raw)
-                    .to_string(),
-                obj.get("customDTRate").cloned().unwrap_or(Value::Null),
-                obj.get("customModName").cloned().unwrap_or(Value::Null),
-            ),
-            _ => (mods_raw.clone(), Value::Null, Value::Null),
-        };
+        let mods = self.mod_group.clone().unwrap_or_else(|| "NM".into());
+        let raw = &self.mod_raw_json;
 
         let mut v = json!({
             "id": self.id,
@@ -449,7 +452,8 @@ impl MapSelection {
             "cs": self.cs,
             "od": self.od,
             "hp": self.hp,
-            "selectedMods": mods,
+            "modGroup": mods,
+            "modRawJson": raw,
             "modPosition": self.mod_position.unwrap_or(1),
             "comment": self.comment.clone().unwrap_or_default(),
             "selectedBy": self.selected_by,
@@ -465,12 +469,6 @@ impl MapSelection {
             "createdAt": self.created_at.and_utc().to_rfc3339(),
             "updatedAt": self.updated_at.and_utc().to_rfc3339(),
         });
-        if custom_dt_rate != Value::Null {
-            v["customDTRate"] = custom_dt_rate;
-        }
-        if custom_mod_name != Value::Null {
-            v["customModName"] = custom_mod_name;
-        }
         if let Some((username, avatar)) = selected_by_user {
             v["selectedByUsername"] = json!(username);
             v["selectedByAvatar"] = json!(avatar);
@@ -478,27 +476,7 @@ impl MapSelection {
         v
     }
 
-    /// selectedMods 入库编码：带自定义项时存 JSON
-    pub fn encode_mods(
-        mods: &str,
-        custom_dt_rate: Option<f64>,
-        custom_mod_name: Option<&str>,
-    ) -> String {
-        if custom_dt_rate.is_none() && custom_mod_name.is_none() {
-            return mods.to_string();
-        }
-        let mut obj = serde_json::Map::new();
-        obj.insert("mod".into(), json!(mods));
-        if let Some(rate) = custom_dt_rate {
-            obj.insert("customDTRate".into(), json!(rate));
-        }
-        if let Some(name) = custom_mod_name {
-            obj.insert("customModName".into(), json!(name));
-        }
-        Value::Object(obj).to_string()
-    }
-
-    /// 从已存的 selectedMods 提取基础 mod 名
+    /// 从 mod 组字符串提取主 mod（兼容历史 JSON 字符串）。
     pub fn base_mod(mods_stored: &str) -> String {
         match serde_json::from_str::<Value>(mods_stored) {
             Ok(obj) if obj.is_object() => obj

@@ -81,12 +81,9 @@ async fn parse_url(
 struct ModStatsBody {
     #[serde(default)]
     beatmap: Option<Value>,
+    /// mod 选择器输出的 RefMod[]
     #[serde(default)]
-    mods: Option<String>,
-    #[serde(default)]
-    custom_settings: Option<Value>,
-    #[serde(rename = "customSettings", default)]
-    custom_settings_alias: Option<Value>,
+    mods: Option<Value>,
     #[serde(default)]
     osu_content: Option<String>,
     #[serde(rename = "osuContent", default)]
@@ -111,22 +108,50 @@ async fn mod_stats(
         ));
     }
 
-    let custom = body
-        .custom_settings
-        .or(body.custom_settings_alias)
-        .unwrap_or(Value::Null);
-    let custom_mod_name = custom
-        .get("customModName")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let custom_dt_rate = custom.get("customDTRate").and_then(|v| v.as_f64());
-    let custom_da_settings = custom.get("customDASettings").cloned();
-    let mods = body.mods.as_deref().unwrap_or("NM");
+    // 倍率 / lazer mod 名 / DA 参数都直接取自 RefMod[]。
+    let mut custom_mod_name: Option<String> = None;
+    let mut custom_dt_rate: Option<f64> = None;
+    let mut custom_da_settings: Option<Value> = None;
+    let mods_value = body.mods.clone().unwrap_or_else(|| json!("NM"));
+    let mods_raw = if mods_value.is_array() {
+        Some(&mods_value)
+    } else {
+        None
+    };
+    if let Some(arr) = mods_value.as_array() {
+        for entry in arr {
+            let acronym = entry
+                .get("acronym")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_uppercase();
+            let entry_settings = entry.get("settings");
+            match acronym.as_str() {
+                "DT" | "HT" => {
+                    if let Some(rate) = entry_settings
+                        .and_then(|v| v.get("speed_change"))
+                        .and_then(Value::as_f64)
+                    {
+                        custom_dt_rate = Some(rate);
+                    }
+                }
+                "DA" => {
+                    if let Some(da) = entry_settings.cloned() {
+                        custom_da_settings = Some(da);
+                    }
+                }
+                "NM" | "HD" | "HR" | "EZ" | "FL" | "TB" | "FM" => {}
+                other => custom_mod_name = Some(other.to_string()),
+            }
+        }
+    }
+    let mods = mods_value.as_str().unwrap_or("NM");
 
     let settings = ModSettings {
         mods,
         custom_mod_name: custom_mod_name.as_deref(),
         custom_dt_rate,
+        mods_raw,
     };
 
     // rosu-pp 计算（失败时回退模拟值，保持容错）
@@ -161,8 +186,6 @@ async fn mod_stats(
     Ok(ok(json!({
         "modStats": mod_stats,
         "mods": mods,
-        "customModName": custom_mod_name,
-        "customDTRate": custom_dt_rate,
     })))
 }
 
@@ -179,6 +202,7 @@ async fn compute_beatmap_mods(
         mods: selected_mods,
         custom_mod_name: None,
         custom_dt_rate: None,
+        mods_raw: None,
     };
     match calculate_difficulty(beatmap_id, &settings, osu_content).await {
         Ok(r) => {
@@ -220,7 +244,7 @@ struct ParseOszJsonBody {
     season: Option<String>,
     #[serde(default)]
     category: Option<String>,
-    #[serde(rename = "selectedMods", default)]
+    #[serde(rename = "selectedMods", alias = "modGroup", default)]
     selected_mods: Option<String>,
     #[serde(rename = "modPosition", default)]
     mod_position: Option<Value>,

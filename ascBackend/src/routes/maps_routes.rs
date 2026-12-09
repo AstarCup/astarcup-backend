@@ -145,14 +145,12 @@ async fn list_selections(
 #[derive(serde::Deserialize)]
 struct AddSelectionBody {
     url: Option<String>,
-    #[serde(rename = "selectedMods", default)]
-    selected_mods: Option<String>,
+    #[serde(rename = "modGroup", default)]
+    mod_group: Option<String>,
+    #[serde(rename = "modRawJson", default)]
+    mod_raw_json: Option<Value>,
     #[serde(rename = "modPosition", default)]
     mod_position: Option<i64>,
-    #[serde(rename = "customDTRate", default)]
-    custom_dt_rate: Option<f64>,
-    #[serde(rename = "customModName", default)]
-    custom_mod_name: Option<String>,
     #[serde(default)]
     comment: Option<String>,
     #[serde(default)]
@@ -222,11 +220,11 @@ async fn add_selection(
     }
 
     let now = Utc::now().naive_utc();
-    let encoded_mods = MapSelection::encode_mods(
-        body.selected_mods.as_deref().unwrap_or("NM"),
-        body.custom_dt_rate,
-        body.custom_mod_name.as_deref(),
-    );
+    let mod_group = body.mod_group.clone().unwrap_or_else(|| "NM".into());
+    let mod_raw_json = body
+        .mod_raw_json
+        .clone()
+        .unwrap_or_else(|| MapSelection::mods_to_raw(&mod_group));
 
     let data: Value;
     if body.is_custom_pool {
@@ -263,7 +261,8 @@ async fn add_selection(
             "cs": body.cs.unwrap_or(4.0),
             "od": body.od.unwrap_or(8.0),
             "hp": body.hp.unwrap_or(6.0),
-            "selectedMods": encoded_mods,
+            "modGroup": mod_group.clone(),
+            "modRawJson": mod_raw_json.clone(),
             "modPosition": body.mod_position.unwrap_or(1),
             "comment": body.comment.clone().unwrap_or_default(),
             "selectedBy": body.selected_by,
@@ -360,7 +359,8 @@ async fn add_selection(
             "cs": cs,
             "od": od,
             "hp": hp,
-            "selectedMods": encoded_mods,
+            "modGroup": mod_group.clone(),
+            "modRawJson": mod_raw_json.clone(),
             "modPosition": body.mod_position.unwrap_or(1),
             "comment": body.comment.clone().unwrap_or_default(),
             "selectedBy": body.selected_by,
@@ -403,12 +403,13 @@ async fn add_selection(
                 map_selections::cs.eq(insert_data["cs"].as_f64().unwrap_or(0.0)),
                 map_selections::od.eq(insert_data["od"].as_f64().unwrap_or(0.0)),
                 map_selections::hp.eq(insert_data["hp"].as_f64().unwrap_or(0.0)),
-                map_selections::selected_mods.eq(Some(
-                    insert_data["selectedMods"]
+                map_selections::mod_group.eq(Some(
+                    insert_data["modGroup"]
                         .as_str()
                         .unwrap_or("NM")
                         .to_string(),
                 )),
+                map_selections::mod_raw_json.eq(insert_data["modRawJson"].clone()),
                 map_selections::mod_position
                     .eq(Some(insert_data["modPosition"].as_i64().unwrap_or(1) as i32)),
                 map_selections::comment.eq(Some(
@@ -456,8 +457,10 @@ async fn add_selection(
 
 #[derive(serde::Deserialize)]
 struct UpdateSelectionBody {
-    #[serde(rename = "selectedMods", default)]
-    selected_mods: Option<String>,
+    #[serde(rename = "modGroup", default)]
+    mod_group: Option<String>,
+    #[serde(rename = "modRawJson", default)]
+    mod_raw_json: Option<Value>,
     #[serde(default)]
     comment: Option<String>,
     #[serde(default)]
@@ -488,10 +491,6 @@ struct UpdateSelectionBody {
     total_length: Option<i64>,
     #[serde(rename = "maxCombo", default)]
     max_combo: Option<i64>,
-    #[serde(rename = "customModName", default)]
-    custom_mod_name: Option<String>,
-    #[serde(rename = "customDTRate", default)]
-    custom_dt_rate: Option<f64>,
     #[serde(rename = "starRating", default)]
     star_rating: Option<f64>,
     #[serde(rename = "moddedStats", default)]
@@ -514,7 +513,8 @@ async fn update_selection(
     Path(id): Path<i32>,
     Json(body): Json<UpdateSelectionBody>,
 ) -> ApiResult<Json<Value>> {
-    let any_update = body.selected_mods.is_some()
+    let any_update = body.mod_group.is_some()
+        || body.mod_raw_json.is_some()
         || body.comment.is_some()
         || body.approved.is_some()
         || body.padding.is_some()
@@ -530,8 +530,6 @@ async fn update_selection(
         || body.is_origin.is_some()
         || body.total_length.is_some()
         || body.max_combo.is_some()
-        || body.custom_mod_name.is_some()
-        || body.custom_dt_rate.is_some()
         || body.star_rating.is_some()
         || body.modded_stats.is_some()
         || body.ar.is_some()
@@ -543,42 +541,18 @@ async fn update_selection(
         return Err(AppError::bad_request("没有提供要更新的字段"));
     }
 
-    // selectedMods 编码：提供 selectedMods 时按其编码；仅提供自定义字段时取基础 mod 重新编码
-    let new_mods: Option<String> = if body.selected_mods.is_some()
-        || body.custom_dt_rate.is_some()
-        || body.custom_mod_name.is_some()
-    {
-        let base = body.selected_mods.clone();
-        if let Some(mods) = &base {
-            Some(MapSelection::encode_mods(
-                mods,
-                body.custom_dt_rate,
-                body.custom_mod_name.as_deref(),
-            ))
+    // modGroup 存 mod 组字符串，modRawJson 存 osu! 标准 mod 数组。
+    let (new_group, new_raw): (Option<String>, Option<Value>) =
+        if body.mod_group.is_some() || body.mod_raw_json.is_some() {
+            let group = body.mod_group.clone();
+            let raw = body
+                .mod_raw_json
+                .clone()
+                .unwrap_or_else(|| MapSelection::mods_to_raw(group.as_deref().unwrap_or("NM")));
+            (group, Some(raw))
         } else {
-            // 取当前值的基础 mod
-            let current = run_db(&state.pool, move |conn| {
-                map_selections::table
-                    .find(id)
-                    .select(map_selections::selected_mods)
-                    .first::<Option<String>>(conn)
-                    .optional()
-                    .map_err(AppError::from)
-            })
-            .await?;
-            let base_mod = current
-                .flatten()
-                .map(|s| MapSelection::base_mod(&s))
-                .unwrap_or_else(|| "NM".into());
-            Some(MapSelection::encode_mods(
-                &base_mod,
-                body.custom_dt_rate,
-                body.custom_mod_name.as_deref(),
-            ))
-        }
-    } else {
-        None
-    };
+            (None, None)
+        };
 
     // moddedStats 覆盖基础属性（原版二选一）
     let (ar, cs, od, hp, bpm) = if let Some(m) = &body.modded_stats {
@@ -606,7 +580,8 @@ async fn update_selection(
     let n = run_db(&state.pool, move |conn| {
         diesel::update(map_selections::table.find(id))
             .set((
-                new_mods.map(|v| map_selections::selected_mods.eq(Some(v))),
+                new_group.map(|v| map_selections::mod_group.eq(Some(v))),
+                new_raw.map(|v| map_selections::mod_raw_json.eq(v)),
                 body.comment
                     .clone()
                     .map(|v| map_selections::comment.eq(Some(v))),
