@@ -43,22 +43,18 @@ pub fn create_token(
         avatar_url: avatar_url.unwrap_or("").to_string(),
         exp,
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(cfg.jwt_secret.as_bytes()),
-    )
-    .map_err(|e| AppError::internal(format!("签发会话失败: {e}")))
+    let key = EncodingKey::from_secret(cfg.jwt_secret.as_bytes())
+        .map_err(|e| AppError::internal(format!("签发会话失败: {e}")))?;
+    encode(&Header::default(), &claims, &key)
+        .map_err(|e| AppError::internal(format!("签发会话失败: {e}")))
 }
 
 pub fn verify_token(cfg: &Config, token: &str) -> Result<Claims, AppError> {
-    decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(cfg.jwt_secret.as_bytes()),
-        &Validation::default(),
-    )
-    .map(|d| d.claims)
-    .map_err(|_| AppError::unauthorized("会话无效或已过期"))
+    let key = DecodingKey::from_secret(cfg.jwt_secret.as_bytes())
+        .map_err(|_| AppError::unauthorized("会话无效或已过期"))?;
+    decode::<Claims>(token, &key, &Validation::default())
+        .map(|d| d.claims)
+        .map_err(|_| AppError::unauthorized("会话无效或已过期"))
 }
 
 // ============ Cookie 构造 ============

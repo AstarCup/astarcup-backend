@@ -17,6 +17,7 @@ mod config;
 mod db;
 mod enums;
 mod error;
+mod glibc_compat;
 mod models;
 mod osu_client;
 mod proxy;
