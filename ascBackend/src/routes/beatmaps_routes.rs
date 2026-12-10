@@ -18,6 +18,7 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 
 use crate::error::{ApiResult, AppError, ok};
+use crate::mods::ParsedMods;
 use crate::state::AppState;
 use crate::util::{
     ModSettings, build_mod_stats, calculate_difficulty, custom_osz_path, osu_to_beatmap_info,
@@ -51,10 +52,7 @@ async fn parse_url(
     Json(body): Json<ParseUrlBody>,
 ) -> ApiResult<Json<Value>> {
     if let Some(osu_id) = &body.osu_id {
-        let permissions = crate::routes::users_routes::permissions_json(&state, osu_id).await?;
-        if !permissions["isadmin"].as_bool().unwrap_or(false) {
-            return Err(AppError::forbidden("您没有权限访问选图系统"));
-        }
+        crate::permissions::require_map_access(&state, osu_id).await?;
     }
     let parsed = parse_beatmap_url(&body.url);
     if parsed.beatmap_id.is_none() && parsed.beatmapset_id.is_none() {
@@ -91,7 +89,7 @@ struct ModStatsBody {
 }
 
 async fn mod_stats(
-    _state: State<AppState>,
+    state: State<AppState>,
     Json(body): Json<ModStatsBody>,
 ) -> ApiResult<Json<Value>> {
     let beatmap_info = body.beatmap.clone().unwrap_or(Value::Null);
@@ -108,55 +106,26 @@ async fn mod_stats(
         ));
     }
 
-    // 倍率 / lazer mod 名 / DA 参数都直接取自 RefMod[]。
-    let mut custom_mod_name: Option<String> = None;
-    let mut custom_dt_rate: Option<f64> = None;
-    let mut custom_da_settings: Option<Value> = None;
+    // 倍率 / lazer mod 名 / DA 参数统一由 ParsedMods 从 RefMod[] 解析。
     let mods_value = body.mods.clone().unwrap_or_else(|| json!("NM"));
     let mods_raw = if mods_value.is_array() {
         Some(&mods_value)
     } else {
         None
     };
-    if let Some(arr) = mods_value.as_array() {
-        for entry in arr {
-            let acronym = entry
-                .get("acronym")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_uppercase();
-            let entry_settings = entry.get("settings");
-            match acronym.as_str() {
-                "DT" | "HT" => {
-                    if let Some(rate) = entry_settings
-                        .and_then(|v| v.get("speed_change"))
-                        .and_then(Value::as_f64)
-                    {
-                        custom_dt_rate = Some(rate);
-                    }
-                }
-                "DA" => {
-                    if let Some(da) = entry_settings.cloned() {
-                        custom_da_settings = Some(da);
-                    }
-                }
-                "NM" | "HD" | "HR" | "EZ" | "FL" | "TB" | "FM" => {}
-                other => custom_mod_name = Some(other.to_string()),
-            }
-        }
-    }
     let mods = mods_value.as_str().unwrap_or("NM");
+    let parsed = ParsedMods::parse(mods_raw, mods, None, None);
 
     let settings = ModSettings {
         mods,
-        custom_mod_name: custom_mod_name.as_deref(),
-        custom_dt_rate,
+        custom_mod_name: parsed.custom_name.as_deref(),
+        custom_dt_rate: Some(parsed.rate),
         mods_raw,
     };
 
     // rosu-pp 计算（失败时回退模拟值，保持容错）
     let (full_result, star_rating, aim, speed) =
-        match calculate_difficulty(beatmap_id, &settings, osu_content.as_deref()).await {
+        match calculate_difficulty(&state, beatmap_id, &settings, osu_content.as_deref()).await {
             Ok(r) => {
                 let sr = r.get("star_rating").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let a = r
@@ -179,7 +148,7 @@ async fn mod_stats(
         full_result.as_ref(),
         &beatmap_info,
         &settings,
-        custom_da_settings.as_ref(),
+        parsed.da.as_ref(),
     );
     let _ = (star_rating, aim, speed);
 
@@ -193,6 +162,7 @@ async fn mod_stats(
 
 /// 对单个难度执行 mod-stats 计算（内部复用 calculate_difficulty）
 async fn compute_beatmap_mods(
+    state: &AppState,
     mut info: Value,
     osu_content: Option<&str>,
     selected_mods: &str,
@@ -204,7 +174,7 @@ async fn compute_beatmap_mods(
         custom_dt_rate: None,
         mods_raw: None,
     };
-    match calculate_difficulty(beatmap_id, &settings, osu_content).await {
+    match calculate_difficulty(state, beatmap_id, &settings, osu_content).await {
         Ok(r) => {
             info["cs"] = r.get("cs").cloned().unwrap_or(info["cs"].clone());
             info["ar"] = r.get("ar").cloned().unwrap_or(info["ar"].clone());
@@ -386,10 +356,7 @@ async fn parse_osz(
     };
 
     // 权限校验（选图系统 = 管理员）
-    let permissions = crate::routes::users_routes::permissions_json(&state, &user_id).await?;
-    if !permissions["isadmin"].as_bool().unwrap_or(false) {
-        return Err(AppError::forbidden("您没有权限访问选图系统"));
-    }
+    crate::permissions::require_map_access(&state, &user_id).await?;
 
     let selected_mods_c = selected_mods.clone();
     let season_c = season.clone();
@@ -406,7 +373,8 @@ async fn parse_osz(
                 .map(|s| s.to_string());
             let mut merged = info.clone();
             if let Some(content) = &osu_content {
-                merged = compute_beatmap_mods(merged, Some(content), &selected_mods_c).await;
+                merged =
+                    compute_beatmap_mods(&state, merged, Some(content), &selected_mods_c).await;
             } else {
                 merged["starRating"] = json!(5.0);
                 merged["maxCombo"] = json!(0);
@@ -473,7 +441,7 @@ async fn parse_osz(
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
             if let Some(c) = &content {
-                info = compute_beatmap_mods(info, Some(c), &selected_mods_c).await;
+                info = compute_beatmap_mods(&state, info, Some(c), &selected_mods_c).await;
             } else {
                 info["starRating"] = json!(5.0);
                 info["maxCombo"] = json!(0);
@@ -588,10 +556,12 @@ async fn download_beatmap(
         .get(header::CONTENT_DISPOSITION)
         .and_then(|v| v.to_str().ok())
         .and_then(|cd| {
-            let re = regex::Regex::new(r#"filename[^;=\n]*=(([']["']).*?\2|[^;\n]*)"#).ok()?;
-            re.captures(cd)
-                .and_then(|c| c.get(1))
-                .map(|m| m.as_str().replace(['\'', '"'], ""))
+            let re = regex::Regex::new(r#"filename[^;=\n]*=([^;\n]+)"#).ok()?;
+            re.captures(cd).and_then(|c| c.get(1)).map(|m| {
+                m.as_str()
+                    .trim_matches(|c| c == '\'' || c == '"')
+                    .to_string()
+            })
         })
         .unwrap_or_else(|| format!("beatmap_{sid}.osz"));
 

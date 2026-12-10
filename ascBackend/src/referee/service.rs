@@ -19,6 +19,7 @@ use crate::auth::OsuToken;
 use crate::config::Config;
 use crate::db::{DbPool, run_db};
 use crate::error::AppError;
+use crate::http_util::{OSU_API_BASE, OSU_TOKEN_MARGIN_SECS, OSU_TOKEN_URL, response_json};
 use crate::models::RefereeToken;
 use crate::osu_client::OsuClient;
 use crate::schema::referee_tokens;
@@ -26,13 +27,9 @@ use crate::schema::referee_tokens;
 /// osu! 授权 scope：裁判 hub 需要 multiplayer.write_manage，聊天面板需要 chat.read/write
 pub const REF_OAUTH_SCOPES: &str = "public identify chat.read chat.write multiplayer.write_manage";
 
-const OSU_API_BASE: &str = "https://osu.ppy.sh/api/v2";
-const TOKEN_URL: &str = "https://osu.ppy.sh/oauth/token";
 const DEFAULT_HUB_BASE: &str = "https://spectator.ppy.sh";
 const HUB_PATH: &str = "/referee";
 const INVOKE_TIMEOUT: Duration = Duration::from_secs(15);
-/// 令牌过期前 60 秒视为无效，避免请求中途过期
-const TOKEN_MARGIN_SECS: i64 = 60;
 
 /// 连接状态（SSE "state" 事件 / status 接口共用）
 #[derive(Debug, Clone, Serialize)]
@@ -188,7 +185,9 @@ impl RefereeService {
                 .current_state()
                 .last_error
                 .unwrap_or_else(|| "连接尚未建立".to_string());
-            return Err(AppError::bad_request(format!("尚未连接裁判服务器：{detail}")));
+            return Err(AppError::bad_request(format!(
+                "尚未连接裁判服务器：{detail}"
+            )));
         };
         let result = tokio::time::timeout(INVOKE_TIMEOUT, conn.invoke(command, args))
             .await
@@ -297,7 +296,7 @@ impl RefereeService {
             .await?
             .ok_or_else(|| AppError::unauthorized("尚未绑定 osu! 裁判授权"))?;
         let now = Utc::now().naive_utc();
-        if row.expires_at > now + ChronoDuration::seconds(TOKEN_MARGIN_SECS) {
+        if row.expires_at > now + ChronoDuration::seconds(OSU_TOKEN_MARGIN_SECS) {
             return Ok(row.access_token);
         }
         self.refresh_token(&row).await
@@ -311,7 +310,7 @@ impl RefereeService {
         };
         let resp = self
             .http
-            .post(TOKEN_URL)
+            .post(OSU_TOKEN_URL)
             .form(&[
                 ("client_id", self.config.osu_client_id.as_str()),
                 ("client_secret", self.config.osu_client_secret.as_str()),
@@ -321,11 +320,7 @@ impl RefereeService {
             .send()
             .await
             .map_err(|e| AppError::bad_gateway(format!("刷新 osu! token 失败: {e}")))?;
-        let status = resp.status();
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| AppError::internal(format!("解析 osu! token 响应失败: {e}")))?;
+        let (status, body) = response_json(resp, "osu! token").await?;
         if !status.is_success() {
             tracing::warn!("referee token 刷新失败: {body}");
             return Err(AppError::unauthorized(
@@ -359,11 +354,7 @@ impl RefereeService {
             .send()
             .await
             .map_err(|e| AppError::bad_gateway(format!("发送聊天失败: {e}")))?;
-        let status = resp.status();
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| AppError::internal(format!("解析聊天响应失败: {e}")))?;
+        let (status, body) = response_json(resp, "发送聊天").await?;
         if !status.is_success() {
             return Err(AppError::bad_request(format!("发送聊天失败: {body}")));
         }
@@ -389,11 +380,7 @@ impl RefereeService {
             .send()
             .await
             .map_err(|e| AppError::bad_gateway(format!("拉取聊天失败: {e}")))?;
-        let status = resp.status();
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| AppError::internal(format!("解析聊天响应失败: {e}")))?;
+        let (status, body) = response_json(resp, "拉取聊天").await?;
         if !status.is_success() {
             return Err(AppError::bad_request(format!("拉取聊天失败: {body}")));
         }
@@ -413,11 +400,7 @@ impl RefereeService {
             .send()
             .await
             .map_err(|e| AppError::bad_gateway(format!("查询用户失败: {e}")))?;
-        let status = resp.status();
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| AppError::internal(format!("解析用户响应失败: {e}")))?;
+        let (status, body) = response_json(resp, "查询用户").await?;
         if !status.is_success() {
             return Err(AppError::bad_request(format!("查询用户失败: {body}")));
         }
@@ -434,11 +417,7 @@ impl RefereeService {
             .send()
             .await
             .map_err(|e| AppError::bad_gateway(format!("查询 beatmap 失败: {e}")))?;
-        let status = resp.status();
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| AppError::internal(format!("解析 beatmap 响应失败: {e}")))?;
+        let (status, body) = response_json(resp, "查询 beatmap").await?;
         if !status.is_success() {
             return Err(AppError::bad_request(format!("查询 beatmap 失败: {body}")));
         }

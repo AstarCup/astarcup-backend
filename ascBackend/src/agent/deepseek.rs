@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::error::AppError;
+use crate::http_util::response_json;
 
 pub struct DeepSeekClient {
     http: reqwest::Client,
@@ -44,11 +45,7 @@ impl DeepSeekClient {
             .send()
             .await
             .map_err(|e| AppError::bad_gateway(format!("DeepSeek 请求失败: {e}")))?;
-        let status = resp.status();
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| AppError::internal(format!("DeepSeek 响应解析失败: {e}")))?;
+        let (status, body) = response_json(resp, "DeepSeek").await?;
         if !status.is_success() {
             return Err(AppError::bad_gateway(format!(
                 "DeepSeek 调用失败 (HTTP {status}): {body}"

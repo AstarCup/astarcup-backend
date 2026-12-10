@@ -7,9 +7,9 @@ use tokio::sync::Mutex;
 
 use crate::config::Config;
 use crate::error::AppError;
-
-const OSU_API_BASE: &str = "https://osu.ppy.sh/api/v2";
-const TOKEN_URL: &str = "https://osu.ppy.sh/oauth/token";
+use crate::http_util::{
+    OSU_API_BASE, OSU_TOKEN_MARGIN_SECS, OSU_TOKEN_URL, response_json, send_bytes, send_json,
+};
 
 struct CachedToken {
     access_token: String,
@@ -51,7 +51,7 @@ impl OsuClient {
         let resp = self
             .inner
             .http
-            .post(TOKEN_URL)
+            .post(OSU_TOKEN_URL)
             .json(&json!({
                 "grant_type": "client_credentials",
                 "client_id": self.inner.client_id,
@@ -61,11 +61,7 @@ impl OsuClient {
             .send()
             .await
             .map_err(|e| AppError::internal(format!("获取 osu! API token 失败: {e}")))?;
-        let status = resp.status();
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| AppError::internal(format!("解析 osu! token 响应失败: {e}")))?;
+        let (status, body) = response_json(resp, "osu! token").await?;
         if !status.is_success() {
             return Err(AppError::internal(format!(
                 "osu! client_credentials 失败: {body}"
@@ -78,7 +74,8 @@ impl OsuClient {
         let expires_in = body["expires_in"].as_i64().unwrap_or(3600);
         *guard = Some(CachedToken {
             access_token: access_token.clone(),
-            expires_at: Instant::now() + Duration::from_secs((expires_in - 60).max(60) as u64),
+            expires_at: Instant::now()
+                + Duration::from_secs((expires_in - OSU_TOKEN_MARGIN_SECS).max(60) as u64),
         });
         Ok(access_token)
     }
@@ -99,24 +96,10 @@ impl OsuClient {
             .send()
             .await
             .map_err(|e| AppError::internal(format!("请求 osu! API 失败: {e}")))?;
-        let status = resp.status();
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| AppError::internal(format!("解析 osu! API 响应失败: {e}")))?;
-        if !status.is_success() {
-            let code = axum::http::StatusCode::from_u16(status.as_u16())
-                .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
-            return Err(AppError::new(
-                code,
-                format!("osu! API 错误 ({}): {body}", status.as_u16()),
-            ));
-        }
-        Ok(body)
+        send_json(resp, "osu! API").await
     }
 
     /// GET 请求返回原始字节（用于下载 beatmap 文件等）
-    #[allow(dead_code)]
     pub async fn get_bytes(&self, url: &str, query: &[(&str, &str)]) -> Result<Vec<u8>, AppError> {
         let token = self.access_token().await?;
         let mut req = self.inner.http.get(url).bearer_auth(token);
@@ -127,19 +110,6 @@ impl OsuClient {
             .send()
             .await
             .map_err(|e| AppError::internal(format!("下载 osu! 资源失败: {e}")))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let code = axum::http::StatusCode::from_u16(status.as_u16())
-                .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
-            return Err(AppError::new(
-                code,
-                format!("osu! 资源下载失败: HTTP {}", status.as_u16()),
-            ));
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| AppError::internal(format!("读取下载内容失败: {e}")))?;
-        Ok(bytes.to_vec())
+        send_bytes(resp, "osu! 资源下载").await
     }
 }

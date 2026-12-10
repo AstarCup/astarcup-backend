@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::db::{DbPool, run_db};
 use crate::enums::{RegistrationStatus, UserGroup};
 use crate::error::AppError;
+use crate::http_util::{OSU_ME_URL, OSU_TOKEN_URL, response_json};
 use crate::models::User;
 use crate::schema::users;
 use crate::state::AppState;
@@ -243,7 +244,7 @@ pub async fn exchange_code(
     code: &str,
 ) -> Result<OsuToken, AppError> {
     let resp = http
-        .post("https://osu.ppy.sh/oauth/token")
+        .post(OSU_TOKEN_URL)
         .form(&[
             ("client_id", cfg.osu_client_id.as_str()),
             ("client_secret", cfg.osu_client_secret.as_str()),
@@ -254,11 +255,7 @@ pub async fn exchange_code(
         .send()
         .await
         .map_err(|e| AppError::bad_gateway(format!("请求 osu! 授权服务器失败: {e}")))?;
-    let status = resp.status();
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| AppError::internal(format!("解析 osu! 授权响应失败: {e}")))?;
+    let (status, body) = response_json(resp, "osu! 授权").await?;
     if !status.is_success() {
         return Err(AppError::bad_request(format!("osu! 授权失败: {body}")));
     }
@@ -269,16 +266,12 @@ pub async fn exchange_code(
 /// 用 access token 获取 osu! 当前用户信息（/api/v2/me）
 pub async fn fetch_osu_me(http: &reqwest::Client, access_token: &str) -> Result<Value, AppError> {
     let resp = http
-        .get("https://osu.ppy.sh/api/v2/me")
+        .get(OSU_ME_URL)
         .bearer_auth(access_token)
         .send()
         .await
         .map_err(|e| AppError::bad_gateway(format!("请求 osu! 用户信息失败: {e}")))?;
-    let status = resp.status();
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| AppError::internal(format!("解析 osu! 用户信息失败: {e}")))?;
+    let (status, body) = response_json(resp, "osu! 用户信息").await?;
     if !status.is_success() {
         return Err(AppError::bad_request(format!(
             "获取 osu! 用户信息失败: {body}"

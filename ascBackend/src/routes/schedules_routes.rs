@@ -15,8 +15,7 @@ use crate::db::run_db;
 use crate::enums::{MatchupStatus, MessageStatus, MessageType, RoomStatus, ScheduleStatus};
 use crate::error::{ApiResult, AppError, ok, ok_msg};
 use crate::models::{MatchRoom, MatchSchedule, PlayerMatchup};
-use crate::routes::users_routes::permissions_json;
-use crate::schema::{match_rooms, match_schedules, messages, player_matchups, tournament_settings};
+use crate::schema::{match_rooms, match_schedules, messages, player_matchups};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -41,10 +40,7 @@ async fn list_schedules(
     State(state): State<AppState>,
     Query(q): Query<SchedulesQuery>,
 ) -> ApiResult<Json<Value>> {
-    let season_filter = q
-        .season
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "all");
+    let season_filter = crate::settings::parse_season_param(q.season.as_deref())?;
     let schedules = run_db(&state.pool, move |conn| {
         let mut query = match_schedules::table.into_boxed();
         if let Some(s) = season_filter {
@@ -56,14 +52,7 @@ async fn list_schedules(
             .map_err(AppError::from)
     })
     .await?;
-    let rooms = run_db(&state.pool, |conn| {
-        match_rooms::table
-            .load::<MatchRoom>(conn)
-            .map_err(AppError::from)
-    })
-    .await?;
-    let room_by_id: std::collections::HashMap<i32, Value> =
-        rooms.into_iter().map(|r| (r.id, r.to_json())).collect();
+    let room_by_id = crate::rooms::load_rooms_json_map(&state).await?;
 
     let schedules_json: Vec<Value> = schedules
         .iter()
@@ -103,14 +92,9 @@ async fn create_schedule(
     user: crate::auth::SessionUser,
     Json(body): Json<CreateScheduleBody>,
 ) -> ApiResult<Json<Value>> {
-    let permissions = permissions_json(&state, &user.osu_id).await?;
-    let is_admin = permissions["isadmin"].as_bool().unwrap_or(false);
-
     // 模式 1：管理员创建（不需要对战 ID）
     if body.is_admin_create {
-        if !is_admin {
-            return Err(AppError::forbidden("需要管理员权限"));
-        }
+        crate::permissions::require_admin_osu(&state, &user.osu_id).await?;
         let room_id = body
             .room_id
             .ok_or_else(|| AppError::bad_request("缺少必填字段：房间ID、选手1信息、选手2信息"))?;
@@ -126,7 +110,7 @@ async fn create_schedule(
         let p2u = body
             .player2_username
             .ok_or_else(|| AppError::bad_request("缺少选手2信息"))?;
-        let room_id = i32::try_from(room_id).map_err(|_| AppError::bad_request("无效的房间ID"))?;
+        let room_id = crate::util::parse_id(room_id, "房间ID")?;
         let room = load_room(&state, room_id).await?;
         ensure_not_within_2h(&room)?;
         // 赛程赛季跟随房间，保证「房间 / 赛程」在同一赛季内
@@ -155,9 +139,8 @@ async fn create_schedule(
     let room_id = body
         .room_id
         .ok_or_else(|| AppError::bad_request("缺少对战ID或房间ID"))?;
-    let matchup_id =
-        i32::try_from(matchup_id).map_err(|_| AppError::bad_request("无效的对战ID"))?;
-    let room_id = i32::try_from(room_id).map_err(|_| AppError::bad_request("无效的房间ID"))?;
+    let matchup_id = crate::util::parse_id(matchup_id, "对战ID")?;
+    let room_id = crate::util::parse_id(room_id, "房间ID")?;
 
     // 取对战并校验状态与参赛资格
     let matchup = run_db(&state.pool, move |conn| {
@@ -172,6 +155,7 @@ async fn create_schedule(
     if matchup.status != MatchupStatus::Available {
         return Err(AppError::bad_request("该对战已被预约或已完成"));
     }
+    let is_admin = crate::permissions::is_admin_osu(&state, &user.osu_id).await?;
     if !is_admin && user.osu_id != matchup.player1_osu_id && user.osu_id != matchup.player2_osu_id {
         return Err(AppError::forbidden("您不是该对战的参赛选手"));
     }
@@ -352,35 +336,11 @@ pub(crate) async fn notify_booking(
     Ok((message_id, opponent_id, opponent_name))
 }
 
-/// 读取当前赛季（tournament_settings.current_season），默认 s1。
-pub(crate) async fn current_season(state: &AppState) -> Result<String, AppError> {
-    let raw = run_db(&state.pool, |conn| {
-        tournament_settings::table
-            .filter(tournament_settings::setting_key.eq("current_season"))
-            .select(tournament_settings::setting_value)
-            .first::<String>(conn)
-            .optional()
-            .map_err(AppError::from)
-    })
-    .await?;
-    let season = raw
-        .map(|v| {
-            serde_json::from_str::<Value>(&v)
-                .ok()
-                .and_then(|x| x.as_str().map(str::to_string))
-                .unwrap_or(v)
-        })
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "s1".to_string());
-    Ok(season)
-}
-
 /// 房间的赛季（房间没标注时回退到当前赛季）
 pub(crate) async fn season_of_room(state: &AppState, room: &MatchRoom) -> Result<String, AppError> {
     match room.season.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => Ok(s.to_ascii_lowercase()),
-        _ => current_season(state).await,
+        _ => Ok(crate::settings::current_season(state).await?),
     }
 }
 
@@ -461,8 +421,7 @@ async fn update_schedule_status(
 ) -> ApiResult<Json<Value>> {
     let new_status =
         ScheduleStatus::parse(&body.status).ok_or_else(|| AppError::bad_request("无效的状态"))?;
-    let permissions = permissions_json(&state, &user.osu_id).await?;
-    let is_admin = permissions["isadmin"].as_bool().unwrap_or(false);
+    let is_admin = crate::permissions::is_admin_osu(&state, &user.osu_id).await?;
 
     if !is_admin {
         // 玩家：必须是参与者
@@ -545,17 +504,8 @@ async fn update_schedule_details(
         }
         None => None,
     };
-    let season = body
-        .season
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase());
-    if let Some(season) = &season {
-        if !crate::routes::bot_routes::valid_season_id(season) {
-            return Err(AppError::bad_request("无效的赛季 ID"));
-        }
-    }
+    // 解析后的值只作为「设置赛季」的过滤值；是否清除赛季仍由原始 clearSeason 字段决定
+    let season = crate::settings::parse_season_param(body.season.as_deref())?;
     // Some(None) = 清除赛季，Some(Some(v)) = 设置，None = 不修改
     let season_change = if body.clear_season {
         Some(None)

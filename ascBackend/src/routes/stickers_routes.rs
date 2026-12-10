@@ -27,6 +27,20 @@ const MAX_PER_MINUTE: i64 = 20;
 /// 一次返回的上限
 const MAX_LIST: i64 = 2000;
 
+/// 贴纸「本人或管理员」权限校验（player/canvas 贴纸共用）。
+/// `created_by` 为 None（无主贴纸）时仅管理员可操作；`message` 由调用方传入以保留各端点原文案。
+pub(crate) fn require_owner_or_admin(
+    created_by: Option<&str>,
+    osu_id: &str,
+    is_admin: bool,
+    message: &str,
+) -> ApiResult<()> {
+    if !is_admin && created_by != Some(osu_id) {
+        return Err(AppError::forbidden(message));
+    }
+    Ok(())
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/stickers", get(list).post(create))
@@ -166,9 +180,12 @@ async fn remove(
             .optional()
             .map_err(AppError::from)?
             .ok_or_else(|| AppError::not_found("贴纸不存在"))?;
-        if !is_admin && sticker.created_by != osu_id {
-            return Err(AppError::forbidden("只能删除自己贴的表情"));
-        }
+        require_owner_or_admin(
+            Some(&sticker.created_by),
+            &osu_id,
+            is_admin,
+            "只能删除自己贴的表情",
+        )?;
         diesel::delete(player_stickers::table.filter(player_stickers::id.eq(id)))
             .execute(conn)
             .map_err(AppError::from)?;

@@ -7,6 +7,7 @@ use diesel::{Identifiable, Queryable, Selectable};
 
 use crate::enums::*;
 use crate::schema::*;
+use crate::util::ts;
 
 // ============ ScheduledTask（计划任务） ============
 
@@ -37,7 +38,7 @@ impl ScheduledTask {
             "startTime": self.start_time,
             "runAmount": self.run_amount,
             "params": self.params,
-            "lastRunAt": self.last_run_at.map(|t| t.to_string()),
+            "lastRunAt": self.last_run_at.map(ts),
             "lastRunNote": self.last_run_note,
         })
     }
@@ -103,7 +104,7 @@ impl User {
             "id": self.id,
             "osuId": self.osu_id,
             "username": self.username,
-            "registeredAt": self.registered_at.and_utc().to_rfc3339(),
+            "registeredAt": ts(self.registered_at),
             "avatarUrl": self.avatar_url,
             "pp": self.pp.unwrap_or(0.0),
             "globalRank": self.global_rank,
@@ -126,11 +127,11 @@ impl User {
             })),
             "guServerUserId": self.gu_server_user_id,
             "guServerUsername": self.gu_server_username,
-            "guServerBindAt": self.gu_server_bind_at.map(|t| t.and_utc().to_rfc3339()),
+            "guServerBindAt": self.gu_server_bind_at.map(ts),
             "g0v0Bound": self.gu_server_user_id.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
             "qq": self.qq,
-            "createdAt": self.created_at.and_utc().to_rfc3339(),
-            "updatedAt": self.updated_at.and_utc().to_rfc3339(),
+            "createdAt": ts(self.created_at),
+            "updatedAt": ts(self.updated_at),
         })
     }
 }
@@ -161,16 +162,16 @@ impl MatchRoom {
             "id": self.id,
             "roomName": self.room_name,
             "roundNumber": self.round_number,
-            "matchDate": self.match_date.and_utc().to_rfc3339(),
-            "matchTime": self.match_time.and_utc().to_rfc3339(),
+            "matchDate": ts(self.match_date),
+            "matchTime": ts(self.match_time),
             "matchNumber": self.match_number,
             "maxParticipants": self.max_participants,
             "status": self.status.as_str(),
             "description": self.description,
             "season": self.season,
             "createdBy": self.created_by,
-            "createdAt": self.created_at.and_utc().to_rfc3339(),
-            "updatedAt": self.updated_at.and_utc().to_rfc3339(),
+            "createdAt": ts(self.created_at),
+            "updatedAt": ts(self.updated_at),
         })
     }
 }
@@ -215,8 +216,8 @@ impl MatchSchedule {
             "matchLink": self.match_link,
             "streamLink": self.stream_link,
             "createdBy": self.created_by,
-            "createdAt": self.created_at.and_utc().to_rfc3339(),
-            "updatedAt": self.updated_at.and_utc().to_rfc3339(),
+            "createdAt": ts(self.created_at),
+            "updatedAt": ts(self.updated_at),
         });
         if let Some(room) = room {
             v["room"] = room.clone();
@@ -255,8 +256,8 @@ impl PlayerMatchup {
             "status": self.status.as_str(),
             "season": self.season,
             "createdBy": self.created_by,
-            "createdAt": self.created_at.and_utc().to_rfc3339(),
-            "updatedAt": self.updated_at.and_utc().to_rfc3339(),
+            "createdAt": ts(self.created_at),
+            "updatedAt": ts(self.updated_at),
         });
         if let Some(room) = room {
             v["room"] = room.clone();
@@ -297,8 +298,8 @@ impl Message {
             "content": self.content,
             "relatedMatchupId": self.related_matchup_id,
             "status": self.status.as_str(),
-            "createdAt": self.created_at.and_utc().to_rfc3339(),
-            "updatedAt": self.updated_at.and_utc().to_rfc3339(),
+            "createdAt": ts(self.created_at),
+            "updatedAt": ts(self.updated_at),
         })
     }
 }
@@ -325,8 +326,8 @@ impl StaffRoomAssignment {
             "staffOsuId": self.staff_osu_id,
             "staffUsername": self.staff_username,
             "role": self.role.as_str(),
-            "createdAt": self.created_at.and_utc().to_rfc3339(),
-            "updatedAt": self.updated_at.and_utc().to_rfc3339(),
+            "createdAt": ts(self.created_at),
+            "updatedAt": ts(self.updated_at),
         });
         if let Some(room) = room {
             v["room"] = room.clone();
@@ -357,8 +358,8 @@ impl MatchScore {
             "playerOsuId": self.player_osu_id,
             "playerUsername": self.player_username,
             "score": self.score,
-            "createdAt": self.created_at.and_utc().to_rfc3339(),
-            "updatedAt": self.updated_at.and_utc().to_rfc3339(),
+            "createdAt": ts(self.created_at),
+            "updatedAt": ts(self.updated_at),
         })
     }
 }
@@ -457,7 +458,7 @@ impl MapSelection {
             "modPosition": self.mod_position.unwrap_or(1),
             "comment": self.comment.clone().unwrap_or_default(),
             "selectedBy": self.selected_by,
-            "selectedAt": self.selected_at.and_utc().to_rfc3339(),
+            "selectedAt": ts(self.selected_at),
             "season": self.season,
             "category": self.category,
             "url": self.url,
@@ -466,8 +467,8 @@ impl MapSelection {
             "padding": self.padding,
             "isCustome": self.is_custome,
             "isOrigin": self.is_origin,
-            "createdAt": self.created_at.and_utc().to_rfc3339(),
-            "updatedAt": self.updated_at.and_utc().to_rfc3339(),
+            "createdAt": ts(self.created_at),
+            "updatedAt": ts(self.updated_at),
         });
         if let Some((username, avatar)) = selected_by_user {
             v["selectedByUsername"] = json!(username);
@@ -513,8 +514,8 @@ impl MapComment {
             "username": self.username,
             "avatarUrl": self.avatar_url,
             "comment": self.comment,
-            "createdAt": self.created_at.and_utc().to_rfc3339(),
-            "updatedAt": self.updated_at.and_utc().to_rfc3339(),
+            "createdAt": ts(self.created_at),
+            "updatedAt": ts(self.updated_at),
         })
     }
 }
@@ -541,8 +542,8 @@ impl BotPlatformBinding {
             "platformUserId": self.platform_user_id,
             "osuId": self.osu_id,
             "displayName": self.display_name,
-            "createdAt": self.created_at.and_utc().to_rfc3339(),
-            "updatedAt": self.updated_at.and_utc().to_rfc3339(),
+            "createdAt": ts(self.created_at),
+            "updatedAt": ts(self.updated_at),
         })
     }
 }
@@ -597,7 +598,7 @@ impl News {
             "description": self.description,
             "date": self.date,
             "published": self.published,
-            "updatedAt": self.updated_at.and_utc().to_rfc3339(),
+            "updatedAt": ts(self.updated_at),
         })
     }
 
@@ -611,8 +612,8 @@ impl News {
             "date": self.date,
             "content": self.content,
             "published": self.published,
-            "createdAt": self.created_at.and_utc().to_rfc3339(),
-            "updatedAt": self.updated_at.and_utc().to_rfc3339(),
+            "createdAt": ts(self.created_at),
+            "updatedAt": ts(self.updated_at),
         })
     }
 }
@@ -632,7 +633,7 @@ impl SeasonRule {
         json!({
             "season": self.season,
             "content": self.content,
-            "updatedAt": self.updated_at.and_utc().to_rfc3339(),
+            "updatedAt": ts(self.updated_at),
         })
     }
 }
@@ -659,7 +660,7 @@ impl RefereeToken {
             "bound": true,
             "username": self.username,
             "osuId": self.osu_id,
-            "expiresAt": self.expires_at.and_utc().to_rfc3339(),
+            "expiresAt": ts(self.expires_at),
         })
     }
 }
@@ -687,7 +688,7 @@ impl PlayerSticker {
             "x": self.x,
             "y": self.y,
             "createdBy": self.created_by,
-            "createdAt": self.created_at.and_utc().to_rfc3339(),
+            "createdAt": ts(self.created_at),
         })
     }
 }
@@ -718,7 +719,7 @@ impl CanvasSticker {
             "scale": self.scale,
             "rotation": self.rotation,
             "createdBy": self.created_by,
-            "createdAt": self.created_at.and_utc().to_rfc3339(),
+            "createdAt": ts(self.created_at),
         })
     }
 }

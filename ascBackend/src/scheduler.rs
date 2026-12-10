@@ -7,7 +7,7 @@
 use chrono::{Duration as ChronoDuration, Local, NaiveTime, Utc};
 use diesel::prelude::*;
 
-use crate::db::{run_db, DbPool};
+use crate::db::{DbPool, run_db};
 use crate::error::AppError;
 use crate::models::ScheduledTask;
 use crate::schema::{scheduled_tasks, users};

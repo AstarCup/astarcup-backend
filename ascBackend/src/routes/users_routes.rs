@@ -125,13 +125,18 @@ async fn register(
             "缺少必要字段 (osuId, username, country)",
         ));
     }
-    if body.qq.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
+    if body
+        .qq
+        .as_deref()
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
         return Err(AppError::bad_request("请填写 QQ 号"));
     }
 
     // 报名门槛：仅在「使用 g0v0 比赛」开启时才强制绑定 g0v0 账号
-    let settings = crate::routes::bot_routes::load_settings_map(&state).await?;
-    let require_gv0 = crate::routes::bot_routes::setting_bool(settings.get("use_gv0"));
+    let settings = crate::settings::load_settings_map(&state).await?;
+    let require_gv0 = crate::settings::setting_bool(settings.get("use_gv0"));
     if require_gv0 {
         let osu_id_check = body.osu_id.clone();
         let bound: Option<String> = run_db(&state.pool, move |conn| {
@@ -149,7 +154,7 @@ async fn register(
         }
     }
 
-    let season = current_season(&state).await?;
+    let season = crate::settings::current_season(&state).await?;
 
     // 赛季逗号追加去重 + 报名
     let osu_id = body.osu_id.clone();
@@ -219,24 +224,6 @@ async fn register(
     })
     .await?;
     Ok(crate::error::ok_msg("报名成功", user.to_json()))
-}
-
-/// 读取 TournamentSetting.current_season（默认 s1）
-pub async fn current_season(state: &AppState) -> Result<String, AppError> {
-    run_db(&state.pool, |conn| {
-        use crate::schema::tournament_settings;
-        let v: Option<String> = tournament_settings::table
-            .filter(tournament_settings::setting_key.eq("current_season"))
-            .select(tournament_settings::setting_value)
-            .first(conn)
-            .optional()
-            .map_err(AppError::from)?;
-        Ok(v.unwrap_or_else(|| "s1".into())
-            .trim_matches(|c| c == '"' || c == '\'')
-            .trim()
-            .to_string())
-    })
-    .await
 }
 
 // ============ GET /api/users/{osu_id} ============
@@ -310,39 +297,8 @@ async fn me_permissions(
     let Some(user) = user else {
         return Ok(ok(json!({ "isplayer": false, "isadmin": false })));
     };
-    let permissions = permissions_json(&state, &user.osu_id).await?;
+    let permissions = crate::permissions::permissions_json(&state, &user.osu_id).await?;
     Ok(ok(permissions))
-}
-
-/// 权限判定：isadmin = userGroup==admin；isplayer = 非管理员且已报名
-pub async fn permissions_json(state: &AppState, osu_id: &str) -> Result<Value, AppError> {
-    let osu_id = osu_id.to_string();
-    let u = run_db(&state.pool, move |conn| {
-        users::table
-            .filter(users::osu_id.eq(&osu_id))
-            .select((users::user_group, users::registration_status))
-            .first::<(UserGroup, RegistrationStatus)>(conn)
-            .optional()
-            .map_err(AppError::from)
-    })
-    .await?;
-    let is_admin = u
-        .as_ref()
-        .map(|(g, _)| *g == UserGroup::Admin)
-        .unwrap_or(false);
-    let is_registered = u
-        .as_ref()
-        .map(|(_, s)| {
-            matches!(
-                s,
-                RegistrationStatus::Registered | RegistrationStatus::Approved
-            )
-        })
-        .unwrap_or(false);
-    Ok(json!({
-        "isplayer": !is_admin && is_registered,
-        "isadmin": is_admin,
-    }))
 }
 
 // ============ GET /api/me/next-match ============
@@ -354,7 +310,7 @@ async fn me_next_match(
     use crate::schema::{match_rooms, player_matchups};
     let osu_id = user.osu_id.clone();
     // 只取当前赛季的对战：历史赛季的对战不应作为「下一场」出现
-    let current = crate::routes::schedules_routes::current_season(&state).await?;
+    let current = crate::settings::current_season(&state).await?;
     let matchup = run_db(&state.pool, move |conn| {
         player_matchups::table
             .filter(
@@ -491,18 +447,20 @@ async fn admin_list_users(
     .await?;
     let users_json: Vec<Value> = list
         .into_iter()
-        .map(|(osu_id, username, avatar, group, reg, created, season, qq)| {
-            json!({
-                "osuId": osu_id,
-                "username": username,
-                "avatarUrl": avatar,
-                "userGroup": group.as_str(),
-                "registrationStatus": reg.as_str(),
-                "createdAt": created.and_utc().to_rfc3339(),
-                "season": season,
-                "qq": qq,
-            })
-        })
+        .map(
+            |(osu_id, username, avatar, group, reg, created, season, qq)| {
+                json!({
+                    "osuId": osu_id,
+                    "username": username,
+                    "avatarUrl": avatar,
+                    "userGroup": group.as_str(),
+                    "registrationStatus": reg.as_str(),
+                    "createdAt": crate::util::ts(created),
+                    "season": season,
+                    "qq": qq,
+                })
+            },
+        )
         .collect();
     Ok(ok(json!(users_json)))
 }

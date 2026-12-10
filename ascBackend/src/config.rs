@@ -38,6 +38,18 @@ fn env_or(key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+fn env_bool(key: &str, default: bool) -> bool {
+    match env_or(key, if default { "true" } else { "false" })
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "true" | "1" | "yes" => true,
+        "false" | "0" | "no" => false,
+        _ => default,
+    }
+}
+
 impl Config {
     pub fn from_env() -> Self {
         let jwt_secret = env_or("JWT_SECRET", "asc-dev-secret");
@@ -56,7 +68,7 @@ impl Config {
             jwt_secret,
             jwt_expire_days: env_or("JWT_EXPIRE_DAYS", "30").parse().unwrap_or(30),
             cookie_domain: env_or("COOKIE_DOMAIN", ""),
-            cookie_secure: env_or("COOKIE_SECURE", "false") == "true",
+            cookie_secure: env_bool("COOKIE_SECURE", false),
             osu_client_id: env_or("OSU_CLIENT_ID", ""),
             osu_client_secret: env_or("OSU_CLIENT_SECRET", ""),
             osu_redirect_uri: env_or(
@@ -67,7 +79,7 @@ impl Config {
             vocab_dir: env_or("VOCAB_DIR", "./Vocabulary"),
             bot_token: env_or("BOT_TOKEN", ""),
             bot_rules_dir: env_or("BOT_RULES_DIR", "./rules"),
-            g0v0_enabled: env_or("G0V0_ENABLED", "false") == "true",
+            g0v0_enabled: env_bool("G0V0_ENABLED", false),
             g0v0_client_id: env_or("G0V0_CLIENT_ID", ""),
             g0v0_client_secret: env_or("G0V0_CLIENT_SECRET", ""),
             g0v0_redirect_uri: env_or(

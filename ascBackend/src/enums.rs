@@ -81,3 +81,40 @@ pg_enum!(MessageStatus, MessageStatusType, "MessageStatus", {
 pg_enum!(StaffRole, StaffRoleType, "StaffRole", {
     Referee => "referee", Commentator => "commentator", Streamer => "streamer",
 });
+
+// ============ 阶段短码 / 图池类别 ============
+
+/// 阶段短码或类别长值 → 图池 category 存储值
+pub fn stage_to_category(stage: &str) -> Option<&'static str> {
+    match stage.to_ascii_lowercase().as_str() {
+        "qua" | "qualification" => Some("qualification"),
+        "ro32" => Some("ro32"),
+        "ro16" => Some("ro16"),
+        "qf" | "quarterfinals" => Some("quarterfinals"),
+        "sf" | "semifinals" => Some("semifinals"),
+        "f" | "finals" => Some("finals"),
+        "gf" | "grandfinals" => Some("grandfinals"),
+        _ => None,
+    }
+}
+
+/// 阶段短码 → 展示标签
+pub fn stage_label(stage: &str) -> String {
+    match stage.to_ascii_lowercase().as_str() {
+        "qua" | "qualification" => "QUA".to_string(),
+        "ro32" => "RO32".to_string(),
+        "ro16" => "RO16".to_string(),
+        "qf" | "quarterfinals" => "QF".to_string(),
+        "sf" | "semifinals" => "SF".to_string(),
+        "f" | "finals" => "F".to_string(),
+        "gf" | "grandfinals" => "GF".to_string(),
+        "registration" => "Registration".to_string(),
+        other => other.to_uppercase(),
+    }
+}
+
+/// 阶段短码 → 图池 category（未知值原样小写返回）
+pub fn normalize_stage(stage: &str) -> String {
+    let s = stage.trim().to_ascii_lowercase();
+    stage_to_category(&s).unwrap_or(&s).to_string()
+}

@@ -14,10 +14,11 @@ use serde_json::{Value, json};
 use crate::db::run_db;
 use crate::enums::StaffRole;
 use crate::error::{ApiResult, AppError, ok, ok_msg};
-use crate::models::{MapSelection, MatchRoom, MatchSchedule, StaffMember, StaffRoomAssignment, User};
+use crate::models::{
+    MapSelection, MatchRoom, MatchSchedule, StaffMember, StaffRoomAssignment, User,
+};
 use crate::schema::{
-    map_selections, match_rooms, match_schedules, staff_members, staff_room_assignments,
-    tournament_settings, users,
+    map_selections, match_rooms, match_schedules, staff_members, staff_room_assignments, users,
 };
 use crate::state::AppState;
 use crate::util::storage_path;
@@ -35,7 +36,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/staff/stats", get(stats))
         // 工作人员名单（「联系我们」展示 + 管理后台编辑）
         .route("/api/staff", get(list_staff_members))
-        .route("/api/admin/staff", get(list_staff_members).post(create_staff_member))
+        .route(
+            "/api/admin/staff",
+            get(list_staff_members).post(create_staff_member),
+        )
         .route(
             "/api/admin/staff/{id}",
             axum::routing::patch(update_staff_member).delete(delete_staff_member),
@@ -73,7 +77,10 @@ async fn compose_staff_json(state: &AppState, members: Vec<StaffMember>) -> Vec<
     // 自动登记：缺档的 staff 从 osu! 拉取资料填入 users 表
     let known: std::collections::HashSet<&str> =
         user_rows.iter().map(|u| u.osu_id.as_str()).collect();
-    for m in members.iter().filter(|m| !known.contains(m.osu_id.as_str())) {
+    for m in members
+        .iter()
+        .filter(|m| !known.contains(m.osu_id.as_str()))
+    {
         spawn_materialize_user(state, &m.osu_id);
     }
 
@@ -269,23 +276,18 @@ async fn list_assignments(
     _admin: crate::auth::AdminUser,
     Query(q): Query<AssignmentsQuery>,
 ) -> ApiResult<Json<Value>> {
-    let (assignments, rooms) = run_db(&state.pool, move |conn| {
+    let assignments = run_db(&state.pool, move |conn| {
         let mut query = staff_room_assignments::table.into_boxed();
         if let Some(rid) = q.room_id {
             query = query.filter(staff_room_assignments::room_id.eq(rid));
         }
-        let assignments = query
+        query
             .order(staff_room_assignments::created_at.desc())
             .load::<StaffRoomAssignment>(conn)
-            .map_err(AppError::from)?;
-        let rooms = match_rooms::table
-            .load::<MatchRoom>(conn)
-            .map_err(AppError::from)?;
-        Ok((assignments, rooms))
+            .map_err(AppError::from)
     })
     .await?;
-    let room_by_id: std::collections::HashMap<i32, Value> =
-        rooms.into_iter().map(|r| (r.id, r.to_json())).collect();
+    let room_by_id = crate::rooms::load_rooms_json_map(&state).await?;
     let list: Vec<Value> = assignments
         .iter()
         .map(|a| a.to_json(room_by_id.get(&a.room_id)))
@@ -313,23 +315,11 @@ async fn create_assignment(
 ) -> ApiResult<Json<Value>> {
     let role = StaffRole::parse(&body.staff_role)
         .ok_or_else(|| AppError::bad_request("无效的工作人员角色"))?;
-    let room_id = i32::try_from(body.room_id).map_err(|_| AppError::bad_request("无效的房间ID"))?;
+    let room_id = crate::util::parse_id(body.room_id, "房间ID")?;
 
     // 校验申请者（staff_osuId）本身是管理员
-    let staff_id = body.staff_osu_id.clone();
-    let is_admin = run_db(&state.pool, move |conn| {
-        let group: Option<crate::enums::UserGroup> = users::table
-            .filter(users::osu_id.eq(&staff_id))
-            .select(users::user_group)
-            .first(conn)
-            .optional()
-            .map_err(AppError::from)?;
-        Ok(group == Some(crate::enums::UserGroup::Admin))
-    })
-    .await?;
-    if !is_admin {
-        return Err(AppError::forbidden("没有权限申请staff角色"));
-    }
+    crate::permissions::require_admin_osu_msg(&state, &body.staff_osu_id, "没有权限申请staff角色")
+        .await?;
 
     // 防止重复申请同房间同角色
     let staff_id_c = body.staff_osu_id.clone();
@@ -385,6 +375,7 @@ async fn stats(
     State(state): State<AppState>,
     _admin: crate::auth::AdminUser,
 ) -> ApiResult<Json<Value>> {
+    let settings = crate::settings::load_settings_map(&state).await?;
     let (mut data, seasons) = run_db(&state.pool, move |conn| {
         let all_users = users::table.load::<User>(conn).map_err(AppError::from)?;
         let schedules = match_schedules::table
@@ -395,9 +386,6 @@ async fn stats(
             .map_err(AppError::from)?;
         let maps = map_selections::table
             .load::<MapSelection>(conn)
-            .map_err(AppError::from)?;
-        let settings = tournament_settings::table
-            .load::<crate::models::TournamentSetting>(conn)
             .map_err(AppError::from)?;
 
         let approved_players = all_users
@@ -410,11 +398,7 @@ async fn stats(
             .count() as i64;
         let replay_count = schedules.iter().filter(|s| s.replay_link.is_some()).count() as i64;
 
-        let mut settings_map = std::collections::HashMap::new();
-        for s in &settings {
-            settings_map.insert(s.setting_key.clone(), s.setting_value.clone());
-        }
-        let get = |k: &str| settings_map.get(k).cloned().unwrap_or_default();
+        let get = |k: &str| settings.get(k).cloned().unwrap_or_default();
         let or_default = |v: String, d: &str| if v.is_empty() { d.to_string() } else { v };
         let tournament_settings_display = json!({
             "currentSeason": or_default(get("current_season"), "s1"),
@@ -589,14 +573,7 @@ async fn season_replay_count(state: &AppState, season: &str) -> Result<i64, AppE
     let mut count = 0i64;
     let mut dirs = vec![base];
     while let Some(dir) = dirs.pop() {
-        let mut entries = tokio::fs::read_dir(&dir)
-            .await
-            .map_err(|e| AppError::internal(format!("读取目录失败: {e}")))?;
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .map_err(|e| AppError::internal(format!("读取目录失败: {e}")))?
-        {
+        for entry in crate::util::read_dir_entries(&dir).await? {
             let path = entry.path();
             if path.is_dir() {
                 dirs.push(path);

@@ -20,7 +20,7 @@ use crate::error::{ApiResult, AppError, ok, ok_msg};
 use crate::models::{MapComment, MapSelection};
 use crate::schema::{map_comments, map_selections, users};
 use crate::state::AppState;
-use crate::util::parse_beatmap_url;
+use crate::util::{beatmap_to_info, parse_beatmap_url};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -70,6 +70,48 @@ fn selection_to_json(m: &MapSelection, u: Option<&(String, String)>) -> Value {
     m.to_json(u.map(|(n, a)| (n.as_str(), a.as_str())))
 }
 
+/// 统一 moddedStats 的字段覆盖与回退：moddedStats > explicit > base > Null。
+/// 返回 Null 的字段由调用点决定默认值（添加选图回退 0，更新选图则不更新该列）。
+/// 各来源键名沿用原逻辑：moddedStats 用 camelCase 并兼容历史 snake_case alias，
+/// explicit（更新请求的显式字段）用 camelCase，base（beatmap_to_info）用 snake_case
+/// ——注意原 base fallback 查的是 `max_combo`，而 beatmap_to_info 输出的是 `maxCombo`，
+/// 因此该 fallback 恒为 0，这里必须保持一致。
+fn resolve_mod_stats(modded: &Value, base: &Value, explicit: &Value) -> Value {
+    fn pick(source: &Value, keys: &[&str], integer: bool) -> Option<Value> {
+        let v = keys.iter().find_map(|k| source.get(*k))?;
+        if integer {
+            v.as_i64().map(|n| json!(n))
+        } else {
+            v.as_f64().map(|n| json!(n))
+        }
+    }
+    let merge = |mod_keys: &[&str], exp_key: &str, base_key: &str, integer: bool| -> Value {
+        let sources: [(&Value, &[&str]); 3] = [
+            (modded, mod_keys),
+            (explicit, &[exp_key][..]),
+            (base, &[base_key][..]),
+        ];
+        for (src, keys) in sources {
+            if let Some(v) = pick(src, keys, integer) {
+                return v;
+            }
+        }
+        Value::Null
+    };
+    let num = |m: &[&str], e: &str, b: &str| merge(m, e, b, false);
+    let int = |m: &[&str], e: &str, b: &str| merge(m, e, b, true);
+    json!({
+        "ar": num(&["ar"], "ar", "ar"),
+        "cs": num(&["cs"], "cs", "cs"),
+        "od": num(&["od"], "od", "od"),
+        "hp": num(&["hp"], "hp", "hp"),
+        "bpm": num(&["bpm"], "bpm", "bpm"),
+        "starRating": num(&["star_rating", "starRating"], "starRating", "star_rating"),
+        "maxCombo": int(&["max_combo", "maxCombo"], "maxCombo", "max_combo"),
+        "totalLength": int(&["totalLength", "total_length"], "totalLength", "total_length"),
+    })
+}
+
 // ============ GET /api/map-selections ============
 
 #[derive(serde::Deserialize)]
@@ -91,17 +133,11 @@ async fn list_selections(
     }
     if !approved_only {
         // 非公开访问需要管理员权限（原版 verifyMapSelectionAuth/verifyReplayAuth 均为管理员）
-        let permissions = crate::routes::users_routes::permissions_json(
-            &state,
-            &session
-                .as_ref()
-                .ok_or_else(|| AppError::bad_request("缺少osu ID"))?
-                .osu_id,
-        )
-        .await?;
-        if !permissions["isadmin"].as_bool().unwrap_or(false) {
-            return Err(AppError::forbidden("您没有权限访问选图系统"));
-        }
+        let osu_id = &session
+            .as_ref()
+            .ok_or_else(|| AppError::bad_request("缺少osu ID"))?
+            .osu_id;
+        crate::permissions::require_map_access(&state, osu_id).await?;
     }
 
     let season = q.season.unwrap_or_else(|| "s1".into());
@@ -213,11 +249,7 @@ async fn add_selection(
     if body.selected_by.is_empty() {
         return Err(AppError::bad_request("缺少必要参数：selectedBy"));
     }
-    let permissions =
-        crate::routes::users_routes::permissions_json(&state, &body.selected_by).await?;
-    if !permissions["isadmin"].as_bool().unwrap_or(false) {
-        return Err(AppError::forbidden("您没有权限访问选图系统"));
-    }
+    crate::permissions::require_map_access(&state, &body.selected_by).await?;
 
     let now = Utc::now().naive_utc();
     let mod_group = body.mod_group.clone().unwrap_or_else(|| "NM".into());
@@ -299,48 +331,21 @@ async fn add_selection(
         };
 
         // 使用 mod 计算后的参数（如提供）或原参数
-        let (ar, cs, od, hp, sr, bpm, max_combo, total_length) = if let Some(m) = &body.modded_stats {
-            (
-                m.get("ar")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(beatmap["ar"].as_f64().unwrap_or(0.0)),
-                m.get("cs")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(beatmap["cs"].as_f64().unwrap_or(0.0)),
-                m.get("od")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(beatmap["od"].as_f64().unwrap_or(0.0)),
-                m.get("hp")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(beatmap["hp"].as_f64().unwrap_or(0.0)),
-                m.get("star_rating")
-                    .or_else(|| m.get("starRating"))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(beatmap["star_rating"].as_f64().unwrap_or(0.0)),
-                m.get("bpm")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(beatmap["bpm"].as_f64().unwrap_or(0.0)),
-                m.get("max_combo")
-                    .or_else(|| m.get("maxCombo"))
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(beatmap["max_combo"].as_i64().unwrap_or(0)),
-                m.get("totalLength")
-                    .or_else(|| m.get("total_length"))
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(beatmap["total_length"].as_i64().unwrap_or(0)),
-            )
-        } else {
-            (
-                beatmap["ar"].as_f64().unwrap_or(0.0),
-                beatmap["cs"].as_f64().unwrap_or(0.0),
-                beatmap["od"].as_f64().unwrap_or(0.0),
-                beatmap["hp"].as_f64().unwrap_or(0.0),
-                beatmap["star_rating"].as_f64().unwrap_or(0.0),
-                beatmap["bpm"].as_f64().unwrap_or(0.0),
-                beatmap["max_combo"].as_i64().unwrap_or(0),
-                beatmap["total_length"].as_i64().unwrap_or(0),
-            )
-        };
+        let resolved = resolve_mod_stats(
+            body.modded_stats.as_ref().unwrap_or(&Value::Null),
+            &beatmap,
+            &Value::Null,
+        );
+        let (ar, cs, od, hp, sr, bpm, max_combo, total_length) = (
+            resolved["ar"].as_f64().unwrap_or(0.0),
+            resolved["cs"].as_f64().unwrap_or(0.0),
+            resolved["od"].as_f64().unwrap_or(0.0),
+            resolved["hp"].as_f64().unwrap_or(0.0),
+            resolved["starRating"].as_f64().unwrap_or(0.0),
+            resolved["bpm"].as_f64().unwrap_or(0.0),
+            resolved["maxCombo"].as_i64().unwrap_or(0),
+            resolved["totalLength"].as_i64().unwrap_or(0),
+        );
 
         data = json!({
             "beatmapId": beatmap["id"],
@@ -404,10 +409,7 @@ async fn add_selection(
                 map_selections::od.eq(insert_data["od"].as_f64().unwrap_or(0.0)),
                 map_selections::hp.eq(insert_data["hp"].as_f64().unwrap_or(0.0)),
                 map_selections::mod_group.eq(Some(
-                    insert_data["modGroup"]
-                        .as_str()
-                        .unwrap_or("NM")
-                        .to_string(),
+                    insert_data["modGroup"].as_str().unwrap_or("NM").to_string(),
                 )),
                 map_selections::mod_raw_json.eq(insert_data["modRawJson"].clone()),
                 map_selections::mod_position
@@ -554,28 +556,28 @@ async fn update_selection(
             (None, None)
         };
 
-    // moddedStats 覆盖基础属性（原版二选一）
-    let (ar, cs, od, hp, bpm) = if let Some(m) = &body.modded_stats {
-        (
-            m.get("ar").and_then(|v| v.as_f64()).or(body.ar),
-            m.get("cs").and_then(|v| v.as_f64()).or(body.cs),
-            m.get("od").and_then(|v| v.as_f64()).or(body.od),
-            m.get("hp").and_then(|v| v.as_f64()).or(body.hp),
-            m.get("bpm").and_then(|v| v.as_f64()).or(body.bpm),
-        )
-    } else {
-        (body.ar, body.cs, body.od, body.hp, body.bpm)
-    };
-    let star_rating = body
-        .modded_stats
-        .as_ref()
-        .and_then(|m| m.get("starRating").and_then(|v| v.as_f64()))
-        .or(body.star_rating);
-    let max_combo = body
-        .modded_stats
-        .as_ref()
-        .and_then(|m| m.get("maxCombo").and_then(|v| v.as_i64()))
-        .or(body.max_combo);
+    // moddedStats 覆盖基础属性（原版二选一）：无值时保持 None，不更新对应列
+    let explicit = json!({
+        "ar": body.ar,
+        "cs": body.cs,
+        "od": body.od,
+        "hp": body.hp,
+        "bpm": body.bpm,
+        "starRating": body.star_rating,
+        "maxCombo": body.max_combo,
+    });
+    let resolved = resolve_mod_stats(
+        body.modded_stats.as_ref().unwrap_or(&Value::Null),
+        &Value::Null,
+        &explicit,
+    );
+    let ar = resolved["ar"].as_f64();
+    let cs = resolved["cs"].as_f64();
+    let od = resolved["od"].as_f64();
+    let hp = resolved["hp"].as_f64();
+    let bpm = resolved["bpm"].as_f64();
+    let star_rating = resolved["starRating"].as_f64();
+    let max_combo = resolved["maxCombo"].as_i64();
 
     let n = run_db(&state.pool, move |conn| {
         diesel::update(map_selections::table.find(id))
@@ -731,7 +733,7 @@ async fn get_comments(
         }
         Ok(ok(Value::Object(grouped)))
     } else if let Some(mid) = q.map_selection_id {
-        let mid = i32::try_from(mid).map_err(|_| AppError::bad_request("无效的mapSelectionId"))?;
+        let mid = crate::util::parse_id(mid, "mapSelectionId")?;
         let rows = run_db(&state.pool, move |conn| {
             map_comments::table
                 .filter(map_comments::map_selection_id.eq(mid))
@@ -787,8 +789,8 @@ async fn delete_comment(
     user: crate::auth::SessionUser,
     Path(id): Path<i32>,
 ) -> ApiResult<Json<Value>> {
-    let permissions = crate::routes::users_routes::permissions_json(&state, &user.osu_id).await?;
-    let is_admin = permissions["isadmin"].as_bool().unwrap_or(false);
+    // 这里仅用 admin 身份决定删除范围（管理员可删任意评论，普通用户仅能删自己的），并非拒绝访问。
+    let is_admin = crate::permissions::is_admin_osu(&state, &user.osu_id).await?;
     let osu_id = user.osu_id.clone();
     let n = if is_admin {
         run_db(&state.pool, move |conn| {
@@ -823,42 +825,7 @@ pub async fn fetch_beatmap_info(state: &AppState, beatmap_id: i64) -> Result<Val
         .osu
         .get_json(&format!("/beatmaps/{beatmap_id}"), &[])
         .await?;
-    let title_unicode = raw["beatmapset"]["title_unicode"]
-        .as_str()
-        .map(|s| json!(s))
-        .unwrap_or_else(|| raw["beatmapset"]["title"].clone());
-    let artist_unicode = raw["beatmapset"]["artist_unicode"]
-        .as_str()
-        .map(|s| json!(s))
-        .unwrap_or_else(|| raw["beatmapset"]["artist"].clone());
-    let url = raw["url"]
-        .as_str()
-        .map(|s| json!(s))
-        .unwrap_or_else(|| json!(format!("https://osu.ppy.sh/beatmaps/{beatmap_id}")));
-    let cover_url = raw["beatmapset"]["covers"]["cover"]
-        .as_str()
-        .map(|s| json!(s))
-        .unwrap_or_else(|| raw["beatmapset"]["covers"]["card"].clone());
-    Ok(json!({
-        "id": raw["id"],
-        "beatmapsetId": raw["beatmapset_id"],
-        "title": raw["beatmapset"]["title"],
-        "title_unicode": title_unicode,
-        "artist": raw["beatmapset"]["artist"],
-        "artist_unicode": artist_unicode,
-        "version": raw["version"],
-        "creator": raw["beatmapset"]["creator"],
-        "star_rating": raw["difficulty_rating"],
-        "bpm": raw["bpm"],
-        "total_length": raw["total_length"],
-        "maxCombo": raw["max_combo"],
-        "ar": raw["ar"],
-        "cs": raw["cs"],
-        "od": raw["accuracy"],
-        "hp": raw["drain"],
-        "url": url,
-        "cover_url": cover_url,
-    }))
+    Ok(beatmap_to_info(&raw, &raw["beatmapset"]))
 }
 
 /// 获取 beatmapset 全部难度（字段映射与原版 getBeatmapsetInfo 一致）
@@ -872,48 +839,5 @@ pub async fn fetch_beatmapset_info(
         .await?;
     let empty = Vec::new();
     let beatmaps = raw["beatmaps"].as_array().unwrap_or(&empty);
-    let title_unicode = raw["title_unicode"]
-        .as_str()
-        .map(|s| json!(s))
-        .unwrap_or_else(|| raw["title"].clone());
-    let artist_unicode = raw["artist_unicode"]
-        .as_str()
-        .map(|s| json!(s))
-        .unwrap_or_else(|| raw["artist"].clone());
-    let cover_url = raw["covers"]["cover"]
-        .as_str()
-        .map(|s| json!(s))
-        .unwrap_or_else(|| raw["covers"]["card"].clone());
-    let maps = beatmaps
-        .iter()
-        .map(|b| {
-            let url = b["url"].as_str().map(|s| json!(s)).unwrap_or_else(|| {
-                json!(format!(
-                    "https://osu.ppy.sh/beatmaps/{}",
-                    b["id"].as_i64().unwrap_or(0)
-                ))
-            });
-            json!({
-                "id": b["id"],
-                "beatmapsetId": b["beatmapset_id"],
-                "title": raw["title"],
-                "title_unicode": title_unicode,
-                "artist": raw["artist"],
-                "artist_unicode": artist_unicode,
-                "version": b["version"],
-                "creator": raw["creator"],
-                "star_rating": b["difficulty_rating"],
-                "bpm": b["bpm"],
-                "total_length": b["total_length"],
-                "maxCombo": b["max_combo"],
-                "ar": b["ar"],
-                "cs": b["cs"],
-                "od": b["accuracy"],
-                "hp": b["drain"],
-                "url": url,
-                "cover_url": cover_url,
-            })
-        })
-        .collect();
-    Ok(maps)
+    Ok(beatmaps.iter().map(|b| beatmap_to_info(b, &raw)).collect())
 }

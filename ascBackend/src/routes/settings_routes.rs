@@ -12,41 +12,11 @@ use crate::db::run_db;
 use crate::error::{ApiResult, AppError, ok, ok_msg};
 use crate::models::TournamentSetting;
 use crate::schema::tournament_settings;
+use crate::settings::{default_settings, parse_value};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/api/settings", get(get_settings).put(update_settings))
-}
-
-fn default_settings() -> Vec<(&'static str, Value)> {
-    vec![
-        ("tournament_name", json!("")),
-        ("max_pp_for_registration", json!(7000)),
-        ("min_pp_for_registration", json!(0)),
-        ("current_season", json!("s1")),
-        ("current_season_stage", json!("registration")),
-        ("registration_enabled", json!(true)),
-        ("mappool_visible", json!(false)),
-        // 是否使用 g0v0 私服比赛：开启后报名才要求绑定 g0v0 账号
-        ("use_gv0", json!(false)),
-    ]
-}
-
-/// 将字符串值转换为合适的 JSON 类型（与原版解析逻辑一致）
-fn parse_value(raw: &str) -> Value {
-    if let Ok(v) = serde_json::from_str::<Value>(raw) {
-        return v;
-    }
-    if let Ok(n) = raw.parse::<f64>() {
-        if !raw.trim().is_empty() {
-            return json!(n);
-        }
-    }
-    match raw {
-        "true" => json!(true),
-        "false" => json!(false),
-        _ => json!(raw),
-    }
 }
 
 // ============ GET /api/settings ============

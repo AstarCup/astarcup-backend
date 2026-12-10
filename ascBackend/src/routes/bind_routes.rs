@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap};
+use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::auth::{SessionUser, url_encode};
 use crate::db::run_db;
 use crate::error::{ApiResult, AppError, ok, ok_msg};
+use crate::http_util::response_json;
 use crate::schema::users;
 use crate::state::AppState;
 
@@ -44,9 +45,9 @@ fn g0v0_ready(cfg: &crate::config::Config) -> Result<(), AppError> {
 /// 极简随机 state（防 CSRF）：时间戳 + 用户维度散列
 fn gen_state(osu_id: &str) -> String {
     let ts = Utc::now().timestamp_nanos_opt().unwrap_or(0);
-    let h = osu_id
-        .bytes()
-        .fold(0x811c9dc5u32, |acc, b| (acc ^ b as u32).wrapping_mul(0x01000193));
+    let h = osu_id.bytes().fold(0x811c9dc5u32, |acc, b| {
+        (acc ^ b as u32).wrapping_mul(0x01000193)
+    });
     format!("{ts:x}-{h:x}")
 }
 
@@ -124,7 +125,10 @@ async fn bind_callback(
     let cfg = &state.config;
     let resp = state
         .http
-        .post(format!("{}/oauth/token", cfg.g0v0_oauth_base.trim_end_matches('/')))
+        .post(format!(
+            "{}/oauth/token",
+            cfg.g0v0_oauth_base.trim_end_matches('/')
+        ))
         .form(&[
             ("client_id", cfg.g0v0_client_id.as_str()),
             ("client_secret", cfg.g0v0_client_secret.as_str()),
@@ -137,8 +141,7 @@ async fn bind_callback(
     let Ok(resp) = resp else {
         return fail("network");
     };
-    let status = resp.status();
-    let body: Value = match resp.json().await {
+    let (status, body) = match response_json(resp, "g0v0 token").await {
         Ok(v) => v,
         Err(_) => return fail("token_parse"),
     };
@@ -180,10 +183,7 @@ async fn bind_callback(
     let me: Value = match serde_json::from_str(me_text.trim_start_matches('\u{feff}')) {
         Ok(v) => v,
         Err(e) => {
-            tracing::error!(
-                "g0v0 /me 解析失败: {e} 原文: {}",
-                truncate(&me_text, 600)
-            );
+            tracing::error!("g0v0 /me 解析失败: {e} 原文: {}", truncate(&me_text, 600));
             return fail("me_parse");
         }
     };
@@ -221,8 +221,7 @@ async fn bind_callback(
     }
 
     // 清除 state cookie 并跳转前端
-    let mut resp =
-        Redirect::temporary(&format!("{frontend}/player-info?bound=1")).into_response();
+    let mut resp = Redirect::temporary(&format!("{frontend}/player-info?bound=1")).into_response();
     if let Ok(v) = header::HeaderValue::from_str(&format!(
         "{STATE_COOKIE}=; Path=/api/bind; HttpOnly; SameSite=Lax; Max-Age=0"
     )) {

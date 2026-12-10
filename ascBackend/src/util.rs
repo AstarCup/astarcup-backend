@@ -140,83 +140,19 @@ pub struct ModSettings<'a> {
     pub mods_raw: Option<&'a Value>,
 }
 
-/// mods 字符串 → rosu-pp 参数：(legacy bits, clock_rate)。
-/// DT 不进 bits（难度上 DT 等价于 1.5x clock_rate），自定义倍率通过 clock_rate 实现。
+/// mods → rosu-pp 参数：(legacy bits, clock_rate)。
+/// 解析逻辑统一在 `mods::ParsedMods`（RefMod[] 优先，legacy 字符串兜底）。
 fn mods_to_bits_and_rate(s: &ModSettings) -> (u32, f64) {
-    // mod 选择器数组优先：每个 mod 的 settings 直接决定倍率 / 难度位。
-    if let Some(arr) = s.mods_raw.and_then(Value::as_array) {
-        let mut bits = 0u32;
-        let mut rate = 1.0f64;
-        for entry in arr {
-            let acronym = match entry.get("acronym").and_then(Value::as_str) {
-                Some(a) => a.to_uppercase(),
-                None => continue,
-            };
-            let setting = |k: &str| {
-                entry
-                    .get("settings")
-                    .and_then(|v| v.get(k))
-                    .and_then(Value::as_f64)
-            };
-            match acronym.as_str() {
-                "HR" => bits |= 16,
-                "HD" => bits |= 8,
-                "EZ" => bits |= 2,
-                "FL" => bits |= 1024,
-                "DT" => rate = setting("speed_change").unwrap_or(1.5),
-                "HT" => rate = setting("speed_change").unwrap_or(0.75),
-                // DA 等 lazer mod 不影响难度计算
-                _ => {}
-            }
-        }
-        return (bits, rate);
-    }
-
-    let mut bits = 0u32;
-    let mut rate = 1.0f64;
-    if !s.mods.is_empty() && !s.mods.eq_ignore_ascii_case("NM") {
-        let m = s.mods.to_uppercase();
-        if m == "LZ" {
-            // LZ 模式：自定义 lazer mod 不影响难度计算
-            if let Some(name) = s.custom_mod_name {
-                let cm = name.to_uppercase();
-                if cm != "DA"
-                    && !["WG", "MR", "RD", "AS", "CL", "SG", "TC", "AC"].contains(&cm.as_str())
-                {
-                    tracing::info!("未知的 lazer mod: {cm}");
-                }
-            }
-        } else {
-            if m.contains("HR") {
-                bits |= 16; // HardRock
-            }
-            if m.contains("HD") {
-                bits |= 8; // Hidden
-            }
-            if m.contains("EZ") {
-                bits |= 2; // Easy
-            }
-            if m.contains("FL") {
-                bits |= 1024; // Flashlight
-            }
-            if m.contains("DT") {
-                rate = s.custom_dt_rate.unwrap_or(1.5);
-            }
-        }
-    }
-    (bits, rate)
+    let parsed =
+        crate::mods::ParsedMods::parse(s.mods_raw, s.mods, s.custom_mod_name, s.custom_dt_rate);
+    (parsed.bits, parsed.rate)
 }
 
 // ============ rosu-pp 难度计算 ============
 
 /// 把 DA（Difficulty Adjust）参数覆盖写回 .osu 文本，让 rosu-pp 按自定义 CS/AR/OD/HP 算难度。
 fn apply_da_to_osu(content: &str, da: &Value) -> String {
-    let overrides = [
-        ("circle_size", "CircleSize"),
-        ("approach_rate", "ApproachRate"),
-        ("overall_difficulty", "OverallDifficulty"),
-        ("drain_rate", "HPDrainRate"),
-    ];
+    let overrides = crate::mods::DA_FIELDS;
     let mut lines: Vec<String> = Vec::with_capacity(content.lines().count());
     let mut done = [false; 4];
     for line in content.lines() {
@@ -233,10 +169,8 @@ fn apply_da_to_osu(content: &str, da: &Value) -> String {
     }
     // .osu 里缺字段时补在末尾
     for (i, (key, field)) in overrides.iter().enumerate() {
-        if !done[i] {
-            if let Some(v) = da.get(key).and_then(Value::as_f64) {
-                lines.push(format!("{field}:{v}"));
-            }
+        if let (false, Some(v)) = (done[i], da.get(key).and_then(Value::as_f64)) {
+            lines.push(format!("{field}:{v}"));
         }
     }
     lines.join("\n")
@@ -245,45 +179,36 @@ fn apply_da_to_osu(content: &str, da: &Value) -> String {
 /// 使用 rosu-pp（osu!lazer 难度算法的 Rust 移植）计算谱面难度。
 /// 返回与旧 OsuNodeHelper 相同结构的 JSON。
 pub async fn calculate_difficulty(
+    state: &crate::state::AppState,
     beatmap_id: Option<i64>,
     settings: &ModSettings<'_>,
     osu_content: Option<&str>,
 ) -> Result<Value, AppError> {
-    // 1. 获取 .osu 内容（优先使用传入内容，否则从 osu! 下载）
+    // 1. 获取 .osu 内容（优先使用传入内容，否则走共享 osu! 客户端下载）
     let content = match osu_content {
         Some(c) => c.to_string(),
         None => {
             let bid = beatmap_id.ok_or_else(|| {
                 AppError::bad_request("Either beatmapId or osuContent is required")
             })?;
-            let resp = reqwest::get(format!("https://osu.ppy.sh/osu/{bid}"))
-                .await
-                .map_err(|e: reqwest::Error| {
-                    AppError::bad_request(format!("获取 beatmap 文件失败: {e}"))
-                })?;
-            let resp = resp.error_for_status().map_err(|e: reqwest::Error| {
-                AppError::bad_request(format!("获取 beatmap 文件失败: {e}"))
-            })?;
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| AppError::bad_request(format!("读取 beatmap 文件失败: {e}")))?;
+            let bytes = state
+                .osu
+                .get_bytes(&format!("https://osu.ppy.sh/osu/{bid}"), &[])
+                .await?;
             String::from_utf8_lossy(&bytes).to_string()
         }
     };
 
     // DA 覆盖：把自定义 CS/AR/OD/HP 写回 .osu 后再算，星级也会随之变化
-    let content = settings
-        .mods_raw
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter().find(|m| {
-                m.get("acronym")
-                    .and_then(Value::as_str)
-                    .is_some_and(|a| a.eq_ignore_ascii_case("DA"))
-            })
-        })
-        .and_then(|m| m.get("settings"))
+    let da = crate::mods::ParsedMods::parse(
+        settings.mods_raw,
+        settings.mods,
+        settings.custom_mod_name,
+        settings.custom_dt_rate,
+    )
+    .da;
+    let content = da
+        .as_ref()
         .map(|da| apply_da_to_osu(&content, da))
         .unwrap_or(content);
 
@@ -626,5 +551,134 @@ pub fn custom_osz_path(
     match beatmap_id {
         Some(bid) => format!("/custom/{season}_{category}_{selected_mods}{mod_position}_{bid}.osz"),
         None => format!("/custom/{season}_{category}_{selected_mods}{mod_position}.osz"),
+    }
+}
+
+// ============ 通用小工具 ============
+
+/// 统一时间戳序列化（RFC3339 UTC），避免各 to_json 格式不一致。
+pub fn ts(t: chrono::NaiveDateTime) -> String {
+    t.and_utc().to_rfc3339()
+}
+
+/// 统一 i64 → i32 ID 转换与错误文案。
+pub fn parse_id(v: i64, label: &str) -> Result<i32, AppError> {
+    i32::try_from(v).map_err(|_| AppError::bad_request(format!("无效的{label}")))
+}
+
+/// osu! API beatmap 对象 → 前端统一结构（fetch_beatmap_info / fetch_beatmapset_info 共用）。
+/// `b` 为单张谱面对象，`set` 为其所属 beatmapset 对象。
+pub fn beatmap_to_info(b: &Value, set: &Value) -> Value {
+    let unicode_or = |unicode: &str, plain: &str| -> Value {
+        set[unicode]
+            .as_str()
+            .map(|s| json!(s))
+            .unwrap_or_else(|| set[plain].clone())
+    };
+    let cover = set["covers"]["cover"]
+        .as_str()
+        .map(|s| json!(s))
+        .unwrap_or_else(|| set["covers"]["card"].clone());
+    let url = b["url"].as_str().map(|s| json!(s)).unwrap_or_else(|| {
+        json!(format!(
+            "https://osu.ppy.sh/beatmaps/{}",
+            b["id"].as_i64().unwrap_or(0)
+        ))
+    });
+    json!({
+        "id": b["id"],
+        "beatmapsetId": b["beatmapset_id"],
+        "title": set["title"],
+        "title_unicode": unicode_or("title_unicode", "title"),
+        "artist": set["artist"],
+        "artist_unicode": unicode_or("artist_unicode", "artist"),
+        "version": b["version"],
+        "creator": set["creator"],
+        "star_rating": b["difficulty_rating"],
+        "bpm": b["bpm"],
+        "total_length": b["total_length"],
+        "maxCombo": b["max_combo"],
+        "ar": b["ar"],
+        "cs": b["cs"],
+        "od": b["accuracy"],
+        "hp": b["drain"],
+        "url": url,
+        "cover_url": cover,
+    })
+}
+
+/// osu! 分数对象 → 简短文本行（agent 播报用）
+pub fn score_brief_line(s: &Value) -> String {
+    format!(
+        "{} {}分 acc {}%",
+        s["user"]["username"].as_str().unwrap_or("?"),
+        s["total_score"].as_i64().unwrap_or(0),
+        (s["accuracy"].as_f64().unwrap_or(0.0) * 100.0).round() / 100.0,
+    )
+}
+
+/// 回放文件名 `mod位_beatmapId_player_username.osr` 的解析结果
+#[derive(Debug, Clone)]
+pub struct ReplayFileName {
+    pub mod_position: String,
+    pub beatmap_id: String,
+    pub username: String,
+}
+
+pub fn parse_replay_filename(name: &str) -> Option<ReplayFileName> {
+    let parts: Vec<&str> = name.split('_').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    Some(ReplayFileName {
+        mod_position: parts[0].to_string(),
+        beatmap_id: parts[1].to_string(),
+        username: parts[3].trim_end_matches(".osr").to_string(),
+    })
+}
+
+/// 读取目录条目（统一「读取目录失败」错误文案）
+pub async fn read_dir_entries(
+    path: &std::path::Path,
+) -> Result<Vec<tokio::fs::DirEntry>, AppError> {
+    let mut entries = tokio::fs::read_dir(path)
+        .await
+        .map_err(|e| AppError::internal(format!("读取目录失败: {e}")))?;
+    let mut out = Vec::new();
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|e| AppError::internal(format!("读取目录失败: {e}")))?
+    {
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_filename_is_parsed() {
+        let parsed = parse_replay_filename("HD1_12345_s1_player.osr").unwrap();
+        assert_eq!(parsed.mod_position, "HD1");
+        assert_eq!(parsed.beatmap_id, "12345");
+        assert_eq!(parsed.username, "player");
+        assert!(parse_replay_filename("bad_name.osr").is_none());
+    }
+
+    #[test]
+    fn beatmap_info_uses_unicode_and_cover_fallbacks() {
+        let set = json!({
+            "title": "T", "artist": "A", "creator": "C",
+            "covers": { "card": "card.jpg" }
+        });
+        let b = json!({ "id": 42, "version": "Insane", "difficulty_rating": 5.5 });
+        let info = beatmap_to_info(&b, &set);
+        assert_eq!(info["title_unicode"], json!("T"));
+        assert_eq!(info["cover_url"], json!("card.jpg"));
+        assert_eq!(info["url"], json!("https://osu.ppy.sh/beatmaps/42"));
+        assert_eq!(info["star_rating"], json!(5.5));
     }
 }

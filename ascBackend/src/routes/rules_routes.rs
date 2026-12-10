@@ -17,7 +17,6 @@ use crate::auth::AdminUser;
 use crate::db::run_db;
 use crate::error::{ApiResult, AppError, ok, ok_msg};
 use crate::models::SeasonRule;
-use crate::routes::bot_routes::valid_season_id;
 use crate::schema::season_rules;
 use crate::state::AppState;
 
@@ -36,10 +35,8 @@ struct RuleInput {
     content: String,
 }
 
-// ============ GET /api/rules（公开） ============
-
-/// 前台比赛手册 /guide 读取用：与管理后台编辑的是同一份数据
-async fn public_list(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+/// 公开与管理后台两条列表路由共用：查询 + 序列化完全一致，只有鉴权不同。
+async fn list_all_rules(state: &AppState) -> ApiResult<Json<Value>> {
     let items = run_db(&state.pool, |conn| {
         season_rules::table
             .order(season_rules::season.asc())
@@ -51,18 +48,17 @@ async fn public_list(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     Ok(ok(Value::Array(list)))
 }
 
+// ============ GET /api/rules（公开） ============
+
+/// 前台比赛手册 /guide 读取用：与管理后台编辑的是同一份数据
+async fn public_list(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    list_all_rules(&state).await
+}
+
 // ============ GET /api/admin/rules ============
 
 async fn admin_list(State(state): State<AppState>, _admin: AdminUser) -> ApiResult<Json<Value>> {
-    let items = run_db(&state.pool, |conn| {
-        season_rules::table
-            .order(season_rules::season.asc())
-            .load::<SeasonRule>(conn)
-            .map_err(AppError::from)
-    })
-    .await?;
-    let list: Vec<Value> = items.iter().map(|r| r.to_json()).collect();
-    Ok(ok(Value::Array(list)))
+    list_all_rules(&state).await
 }
 
 // ============ PUT /api/admin/rules/{season} ============
@@ -73,12 +69,13 @@ async fn admin_upsert(
     Path(season): Path<String>,
     Json(input): Json<RuleInput>,
 ) -> ApiResult<Json<Value>> {
-    let season = season.trim().to_lowercase();
-    if !valid_season_id(&season) {
-        return Err(AppError::bad_request(
-            "赛季 ID 只能包含字母、数字、中划线或下划线（最长 32 位）",
-        ));
-    }
+    // parse_season_param 统一 trim/小写/校验；这里保留原有的自定义错误文案
+    let season = crate::settings::parse_season_param(Some(&season))
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            AppError::bad_request("赛季 ID 只能包含字母、数字、中划线或下划线（最长 32 位）")
+        })?;
     if input.content.trim().is_empty() {
         return Err(AppError::bad_request("规则内容不能为空"));
     }
@@ -126,12 +123,13 @@ async fn admin_delete(
     _admin: AdminUser,
     Path(season): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let season = season.trim().to_lowercase();
-    if !valid_season_id(&season) {
-        return Err(AppError::bad_request(
-            "赛季 ID 只能包含字母、数字、中划线或下划线（最长 32 位）",
-        ));
-    }
+    // parse_season_param 统一 trim/小写/校验；这里保留原有的自定义错误文案
+    let season = crate::settings::parse_season_param(Some(&season))
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            AppError::bad_request("赛季 ID 只能包含字母、数字、中划线或下划线（最长 32 位）")
+        })?;
     let rows = run_db(&state.pool, move |conn| {
         diesel::delete(season_rules::table.filter(season_rules::season.eq(season)))
             .execute(conn)

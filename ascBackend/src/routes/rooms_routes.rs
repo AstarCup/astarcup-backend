@@ -83,10 +83,7 @@ async fn list_rooms(
         _ => None,
     };
     let with_schedules = q.with_schedules;
-    let season_filter = q
-        .season
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "all");
+    let season_filter = crate::settings::parse_season_param(q.season.as_deref())?;
 
     let rooms = run_db(&state.pool, move |conn| {
         let mut query = match_rooms::table.into_boxed();
@@ -244,7 +241,7 @@ async fn create_room(
     // 赛季：显式传入优先，否则落当前赛季，保证每个房间都有赛季归属
     let season = match body.season.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => s.to_ascii_lowercase(),
-        _ => crate::routes::schedules_routes::current_season(&state).await?,
+        _ => crate::settings::current_season(&state).await?,
     };
     let room = run_db(&state.pool, move |conn| {
         let now = Utc::now().naive_utc();

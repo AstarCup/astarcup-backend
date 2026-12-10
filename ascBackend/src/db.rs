@@ -18,9 +18,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("content_tables", include_str!("../sql/content_tables.sql")),
     ("bot_identity", include_str!("../sql/bot_identity.sql")),
     ("referee_tokens", include_str!("../sql/referee_tokens.sql")),
-    ("player_stickers", include_str!("../sql/player_stickers.sql")),
-    ("canvas_stickers", include_str!("../sql/canvas_stickers.sql")),
-    ("add_schedule_season", include_str!("../sql/add_schedule_season.sql")),
+    (
+        "player_stickers",
+        include_str!("../sql/player_stickers.sql"),
+    ),
+    (
+        "canvas_stickers",
+        include_str!("../sql/canvas_stickers.sql"),
+    ),
+    (
+        "add_schedule_season",
+        include_str!("../sql/add_schedule_season.sql"),
+    ),
     (
         "add_room_matchup_season",
         include_str!("../sql/add_room_matchup_season.sql"),
@@ -29,7 +38,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "add_cover_updated_at",
         include_str!("../sql/add_cover_updated_at.sql"),
     ),
-    ("scheduled_tasks", include_str!("../sql/scheduled_tasks.sql")),
+    (
+        "scheduled_tasks",
+        include_str!("../sql/scheduled_tasks.sql"),
+    ),
     ("staff_members", include_str!("../sql/staff_members.sql")),
 ];
 
@@ -129,13 +141,11 @@ fn record_migration(conn: &mut PgConnection, name: &str) {
 
 /// 既有库检测：核心表 "User" 是否已存在（决定基线 dev_schema 是否执行）
 fn core_tables_exist(conn: &mut PgConnection) -> bool {
-    diesel::sql_query(
-        "SELECT count(*) AS n FROM information_schema.tables WHERE table_name = $1",
-    )
-    .bind::<diesel::sql_types::Text, _>("User")
-    .get_result::<CountRow>(conn)
-    .map(|r| r.n > 0)
-    .unwrap_or(false)
+    diesel::sql_query("SELECT count(*) AS n FROM information_schema.tables WHERE table_name = $1")
+        .bind::<diesel::sql_types::Text, _>("User")
+        .get_result::<CountRow>(conn)
+        .map(|r| r.n > 0)
+        .unwrap_or(false)
 }
 
 /// 在阻塞线程池中执行数据库操作，避免阻塞异步运行时。

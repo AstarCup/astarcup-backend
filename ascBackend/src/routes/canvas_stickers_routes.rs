@@ -16,6 +16,7 @@ use crate::auth::{AdminUser, SessionUser};
 use crate::db::run_db;
 use crate::error::{ApiResult, AppError, ok, ok_msg};
 use crate::models::CanvasSticker;
+use crate::routes::stickers_routes::require_owner_or_admin;
 use crate::schema::canvas_stickers;
 use crate::state::AppState;
 
@@ -29,10 +30,7 @@ const MAX_LIST: i64 = 500;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/canvas-stickers", get(list).post(create))
-        .route(
-            "/api/canvas-stickers/{id}",
-            patch(update).delete(remove),
-        )
+        .route("/api/canvas-stickers/{id}", patch(update).delete(remove))
 }
 
 #[derive(serde::Deserialize)]
@@ -63,10 +61,7 @@ fn clamp_rotation(r: f64) -> f64 {
 
 // ============ GET ============
 
-async fn list(
-    State(state): State<AppState>,
-    Query(q): Query<ListQuery>,
-) -> ApiResult<Json<Value>> {
+async fn list(State(state): State<AppState>, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
     let page = q.page.unwrap_or_else(|| "home".to_string());
     let items = run_db(&state.pool, move |conn| {
         canvas_stickers::table
@@ -109,7 +104,11 @@ async fn create(
     if !valid_token(&body.token) {
         return Err(AppError::bad_request("表情 token 不合法"));
     }
-    if !body.x.is_finite() || !body.y.is_finite() || body.x.abs() > 10000.0 || body.y.abs() > 10000.0 {
+    if !body.x.is_finite()
+        || !body.y.is_finite()
+        || body.x.abs() > 10000.0
+        || body.y.abs() > 10000.0
+    {
         return Err(AppError::bad_request("坐标不合法"));
     }
     let page = body.page.unwrap_or_else(|| "home".to_string());
@@ -184,7 +183,11 @@ async fn update(
     Path(id): Path<i32>,
     Json(body): Json<UpdateBody>,
 ) -> ApiResult<Json<Value>> {
-    if !body.x.is_finite() || !body.y.is_finite() || body.x.abs() > 10000.0 || body.y.abs() > 10000.0 {
+    if !body.x.is_finite()
+        || !body.y.is_finite()
+        || body.x.abs() > 10000.0
+        || body.y.abs() > 10000.0
+    {
         return Err(AppError::bad_request("坐标不合法"));
     }
     let x = body.x.clamp(-10000.0, 10000.0);
@@ -201,9 +204,12 @@ async fn update(
             .optional()
             .map_err(AppError::from)?
             .ok_or_else(|| AppError::not_found("贴纸不存在"))?;
-        if !is_admin && sticker.created_by != osu_id {
-            return Err(AppError::forbidden("只能调整自己贴的表情"));
-        }
+        require_owner_or_admin(
+            Some(&sticker.created_by),
+            &osu_id,
+            is_admin,
+            "只能调整自己贴的表情",
+        )?;
         diesel::update(canvas_stickers::table.filter(canvas_stickers::id.eq(id)))
             .set((
                 canvas_stickers::x.eq(x),
@@ -240,9 +246,12 @@ async fn remove(
             .optional()
             .map_err(AppError::from)?
             .ok_or_else(|| AppError::not_found("贴纸不存在"))?;
-        if !is_admin && sticker.created_by != osu_id {
-            return Err(AppError::forbidden("只能删除自己贴的表情"));
-        }
+        require_owner_or_admin(
+            Some(&sticker.created_by),
+            &osu_id,
+            is_admin,
+            "只能删除自己贴的表情",
+        )?;
         diesel::delete(canvas_stickers::table.filter(canvas_stickers::id.eq(id)))
             .execute(conn)
             .map_err(AppError::from)?;

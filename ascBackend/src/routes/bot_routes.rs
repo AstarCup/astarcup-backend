@@ -43,7 +43,7 @@ use sha2::{Digest, Sha256};
 use crate::db::run_db;
 use crate::enums::{
     MatchupStatus, MessageStatus, MessageType, RegistrationStatus, RoomStatus, ScheduleStatus,
-    UserGroup,
+    UserGroup, stage_label, stage_to_category,
 };
 use crate::error::{ApiResult, AppError, ok, ok_msg};
 use crate::models::{
@@ -54,7 +54,11 @@ use crate::routes::messages_routes::{apply_message_action, load_message};
 use crate::routes::schedules_routes::{claimed_room_ids, load_bookable_room, notify_booking};
 use crate::schema::{
     bot_bind_codes, bot_bind_links, bot_platform_bindings, map_selections, match_rooms,
-    match_schedules, messages, player_matchups, season_rules, tournament_settings, users,
+    match_schedules, messages, player_matchups, season_rules, users,
+};
+use crate::settings::{
+    current_season, load_settings_map, parse_season_param, setting_bool, setting_number,
+    setting_str, valid_season_id,
 };
 use crate::state::AppState;
 
@@ -144,72 +148,6 @@ fn round_label(round: i32) -> &'static str {
         5 => "F",
         6 => "GF",
         _ => "Stage",
-    }
-}
-
-/// 设置值可能是裸字符串，也可能是 JSON 编码的字符串
-fn setting_str(raw: &str) -> String {
-    match serde_json::from_str::<Value>(raw) {
-        Ok(Value::String(s)) => s,
-        _ => raw.to_string(),
-    }
-}
-
-pub(crate) fn setting_bool(raw: Option<&String>) -> bool {
-    raw.map(|r| match serde_json::from_str::<Value>(r) {
-        Ok(Value::Bool(b)) => b,
-        _ => r.trim().eq_ignore_ascii_case("true"),
-    })
-    .unwrap_or(false)
-}
-
-fn setting_number(raw: Option<&String>) -> Option<f64> {
-    raw.and_then(|r| match serde_json::from_str::<Value>(r) {
-        Ok(Value::Number(n)) => n.as_f64(),
-        _ => r.trim().parse::<f64>().ok(),
-    })
-}
-
-pub(crate) async fn load_settings_map(
-    state: &AppState,
-) -> Result<HashMap<String, String>, AppError> {
-    let rows = run_db(&state.pool, |conn| {
-        tournament_settings::table
-            .load::<crate::models::TournamentSetting>(conn)
-            .map_err(AppError::from)
-    })
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| (r.setting_key, r.setting_value))
-        .collect())
-}
-
-/// 设置里的阶段短码 / 图池类别长值 -> 图池类别
-fn stage_to_category(stage: &str) -> Option<&'static str> {
-    match stage.to_ascii_lowercase().as_str() {
-        "qua" | "qualification" => Some("qualification"),
-        "ro32" => Some("ro32"),
-        "ro16" => Some("ro16"),
-        "qf" | "quarterfinals" => Some("quarterfinals"),
-        "sf" | "semifinals" => Some("semifinals"),
-        "f" | "finals" => Some("finals"),
-        "gf" | "grandfinals" => Some("grandfinals"),
-        _ => None,
-    }
-}
-
-fn stage_label(stage: &str) -> String {
-    match stage.to_ascii_lowercase().as_str() {
-        "qua" | "qualification" => "QUA".to_string(),
-        "ro32" => "RO32".to_string(),
-        "ro16" => "RO16".to_string(),
-        "qf" | "quarterfinals" => "QF".to_string(),
-        "sf" | "semifinals" => "SF".to_string(),
-        "f" | "finals" => "F".to_string(),
-        "gf" | "grandfinals" => "GF".to_string(),
-        "registration" => "Registration".to_string(),
-        other => other.to_uppercase(),
     }
 }
 
@@ -323,17 +261,6 @@ fn strip_front_matter(text: &str) -> String {
     }
 }
 
-/// 防止 season 参数被用于路径穿越
-pub(crate) fn valid_season_id(season: &str) -> bool {
-    !season.is_empty()
-        && !season.eq_ignore_ascii_case("all")
-        && season != "全部"
-        && season.len() <= 32
-        && season
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
 fn room_summary(room: &MatchRoom, claimed: bool, time_ok: bool) -> Value {
     json!({
         "id": room.id,
@@ -394,7 +321,7 @@ fn matchup_summary(matchup: &PlayerMatchup, osu_id: &str, rooms: &HashMap<i32, V
         "mySide": my_side,
         "isParticipant": is_participant,
         "room": matchup.room_id.and_then(|id| rooms.get(&id)),
-        "createdAt": matchup.created_at.and_utc().to_rfc3339(),
+        "createdAt": crate::util::ts(matchup.created_at),
     })
 }
 
@@ -523,6 +450,122 @@ async fn available_matchups(
     .await
 }
 
+/// bot 的 rules/settings/mappool 共用的赛事设置上下文：
+/// 一次读取全部设置与当前赛季，再装配各接口共用的 JSON 片段。
+struct TournamentContext {
+    settings: HashMap<String, String>,
+    current_season: String,
+    site: String,
+}
+
+impl TournamentContext {
+    async fn load(state: &AppState) -> ApiResult<Self> {
+        Ok(Self {
+            settings: load_settings_map(state).await?,
+            current_season: current_season(state).await?,
+            site: state.config.frontend_url.trim_end_matches('/').to_string(),
+        })
+    }
+
+    /// 当前赛季（默认 s1）
+    fn season(&self) -> &str {
+        &self.current_season
+    }
+
+    /// 当前阶段（默认 registration）
+    fn stage(&self) -> String {
+        self.settings
+            .get("current_season_stage")
+            .map(|s| setting_str(s))
+            .unwrap_or_else(|| "registration".to_string())
+    }
+
+    fn season_name(&self, season: &str) -> Option<String> {
+        self.settings
+            .get("seasons")
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| {
+                v.get(season)
+                    .and_then(|s| s.get("name"))
+                    .and_then(|n| n.as_str())
+                    .map(str::to_string)
+            })
+    }
+
+    fn tournament_name(&self) -> String {
+        self.settings
+            .get("tournament_name")
+            .map(|s| setting_str(s))
+            .unwrap_or_default()
+    }
+
+    fn rules_markdown(&self) -> Option<String> {
+        self.settings
+            .get("rules")
+            .map(|r| strip_front_matter(&setting_str(r)))
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    /// 原始 seasons 对象（解析失败为 null）
+    fn seasons(&self) -> Value {
+        self.settings
+            .get("seasons")
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .unwrap_or(Value::Null)
+    }
+
+    fn seasons_list(&self) -> Value {
+        seasons_list(self.settings.get("seasons"))
+    }
+
+    /// 报名开关与 PP 区间（默认 0 / 7000）
+    fn registration(&self) -> Value {
+        json!({
+            "enabled": self.settings
+                .get("registration_enabled")
+                .map(|raw| setting_bool(Some(raw)))
+                .unwrap_or(true),
+            "ppRange": {
+                "min": setting_number(self.settings.get("min_pp_for_registration")).unwrap_or(0.0),
+                "max": setting_number(self.settings.get("max_pp_for_registration")).unwrap_or(7000.0),
+            },
+        })
+    }
+
+    fn mappool_visible(&self) -> bool {
+        self.settings
+            .get("mappool_visible")
+            .map(|raw| setting_bool(Some(raw)))
+            .unwrap_or(false)
+    }
+
+    fn booking_policy(&self) -> Value {
+        json!({
+            "timezone": "UTC+8",
+            "minHoursBeforeStart": 2,
+            "note": "距开赛不足 2 小时、房间已被安排、或对战已被预约时无法预约",
+        })
+    }
+
+    /// `include_home`：settings 接口带 home，rules 接口不带。
+    fn site_links(&self, include_home: bool) -> Value {
+        let mut links = json!({
+            "guide": format!("{}/guide", self.site),
+            "schedule": format!("{}/schedule", self.site),
+            "mappool": format!("{}/mappool", self.site),
+            "register": format!("{}/register", self.site),
+        });
+        if include_home {
+            links["home"] = json!(self.site.as_str());
+        }
+        links
+    }
+
+    fn site(&self) -> &str {
+        &self.site
+    }
+}
+
 // ============ GET /api/bot/rules ============
 
 #[derive(Deserialize)]
@@ -535,36 +578,20 @@ async fn bot_rules(
     _bot: BotAuth,
     Query(q): Query<RulesQuery>,
 ) -> ApiResult<Json<Value>> {
-    let settings = load_settings_map(&state).await?;
+    let ctx = TournamentContext::load(&state).await?;
 
-    let current_season = settings
-        .get("current_season")
-        .map(|s| setting_str(s).trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "s1".to_string());
     let season = q
         .season
         .as_deref()
         .map(setting_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
-        .unwrap_or(current_season);
+        .unwrap_or_else(|| ctx.season().to_string());
 
-    let season_name = settings
-        .get("seasons")
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|v| {
-            v.get(&season)
-                .and_then(|s| s.get("name"))
-                .and_then(|n| n.as_str())
-                .map(str::to_string)
-        });
+    let season_name = ctx.season_name(&season);
 
     // 规则文本优先级：tournament_settings.rules（全局覆盖） → season_rules 表 → BOT_RULES_DIR/{season}.md 文件兜底
-    let mut rules_markdown = settings
-        .get("rules")
-        .map(|r| strip_front_matter(&setting_str(r)))
-        .filter(|s| !s.trim().is_empty());
+    let mut rules_markdown = ctx.rules_markdown();
     let mut rules_source = if rules_markdown.is_some() {
         "settings"
     } else {
@@ -608,113 +635,38 @@ async fn bot_rules(
         }
     }
 
-    let site = state.config.frontend_url.trim_end_matches('/').to_string();
-    let tournaments = settings
-        .get("seasons")
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .unwrap_or(Value::Null);
-
-    // 与 /api/settings 的 default_settings 保持一致
-    let registration_enabled = settings
-        .get("registration_enabled")
-        .map(|raw| setting_bool(Some(raw)))
-        .unwrap_or(true);
-    let stage = settings
-        .get("current_season_stage")
-        .map(|s| setting_str(s))
-        .unwrap_or_else(|| "registration".to_string());
-    let mappool_visible = settings
-        .get("mappool_visible")
-        .map(|raw| setting_bool(Some(raw)))
-        .unwrap_or(false);
-
     Ok(ok(json!({
-        "tournamentName": settings.get("tournament_name").map(|s| setting_str(s)).unwrap_or_default(),
+        "tournamentName": ctx.tournament_name(),
         "season": season,
         "seasonName": season_name,
-        "stage": stage,
-        "seasons": tournaments,
-        "registration": {
-            "enabled": registration_enabled,
-            "ppRange": {
-                "min": setting_number(settings.get("min_pp_for_registration")).unwrap_or(0.0),
-                "max": setting_number(settings.get("max_pp_for_registration")).unwrap_or(7000.0),
-            },
-        },
-        "mappoolVisible": mappool_visible,
+        "stage": ctx.stage(),
+        "seasons": ctx.seasons(),
+        "registration": ctx.registration(),
+        "mappoolVisible": ctx.mappool_visible(),
         "rulesMarkdown": rules_markdown,
         "rulesSource": rules_source,
-        "bookingPolicy": {
-            "timezone": "UTC+8",
-            "minHoursBeforeStart": 2,
-            "note": "距开赛不足 2 小时、房间已被安排、或对战已被预约时无法预约",
-        },
-        "site": {
-            "guide": format!("{site}/guide"),
-            "schedule": format!("{site}/schedule"),
-            "mappool": format!("{site}/mappool"),
-            "register": format!("{site}/register"),
-        },
+        "bookingPolicy": ctx.booking_policy(),
+        "site": ctx.site_links(false),
     })))
 }
 
 // ============ GET /api/bot/settings ============
 
 async fn bot_settings(State(state): State<AppState>, _bot: BotAuth) -> ApiResult<Json<Value>> {
-    let settings = load_settings_map(&state).await?;
-    let current_season = settings
-        .get("current_season")
-        .map(|s| setting_str(s).trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "s1".to_string());
-    let season_name = settings
-        .get("seasons")
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|v| {
-            v.get(&current_season)
-                .and_then(|s| s.get("name"))
-                .and_then(|n| n.as_str())
-                .map(str::to_string)
-        });
-    let stage = settings
-        .get("current_season_stage")
-        .map(|s| setting_str(s))
-        .unwrap_or_else(|| "registration".to_string());
-    let site = state.config.frontend_url.trim_end_matches('/').to_string();
+    let ctx = TournamentContext::load(&state).await?;
+    let stage = ctx.stage();
 
     Ok(ok(json!({
-        "tournamentName": settings.get("tournament_name").map(|s| setting_str(s)).unwrap_or_default(),
-        "currentSeason": current_season,
-        "currentSeasonName": season_name,
+        "tournamentName": ctx.tournament_name(),
+        "currentSeason": ctx.season(),
+        "currentSeasonName": ctx.season_name(ctx.season()),
         "currentStage": stage,
         "currentStageLabel": stage_label(&stage),
-        "seasons": seasons_list(settings.get("seasons")),
-        "registration": {
-            "enabled": settings
-                .get("registration_enabled")
-                .map(|r| setting_bool(Some(r)))
-                .unwrap_or(true),
-            "ppRange": {
-                "min": setting_number(settings.get("min_pp_for_registration")).unwrap_or(0.0),
-                "max": setting_number(settings.get("max_pp_for_registration")).unwrap_or(7000.0),
-            },
-        },
-        "mappoolVisible": settings
-            .get("mappool_visible")
-            .map(|r| setting_bool(Some(r)))
-            .unwrap_or(false),
-        "bookingPolicy": {
-            "timezone": "UTC+8",
-            "minHoursBeforeStart": 2,
-            "note": "距开赛不足 2 小时、房间已被安排、或对战已被预约时无法预约",
-        },
-        "site": {
-            "home": site.clone(),
-            "guide": format!("{site}/guide"),
-            "schedule": format!("{site}/schedule"),
-            "mappool": format!("{site}/mappool"),
-            "register": format!("{site}/register"),
-        },
+        "seasons": ctx.seasons_list(),
+        "registration": ctx.registration(),
+        "mappoolVisible": ctx.mappool_visible(),
+        "bookingPolicy": ctx.booking_policy(),
+        "site": ctx.site_links(true),
     })))
 }
 
@@ -731,43 +683,15 @@ async fn bot_mappool(
     _bot: BotAuth,
     Query(q): Query<MappoolQuery>,
 ) -> ApiResult<Json<Value>> {
-    let settings = load_settings_map(&state).await?;
-    let current_season = settings
-        .get("current_season")
-        .map(|s| setting_str(s).trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "s1".to_string());
-    let stage = settings
-        .get("current_season_stage")
-        .map(|s| setting_str(s))
-        .unwrap_or_else(|| "registration".to_string());
-    let visible = settings
-        .get("mappool_visible")
-        .map(|r| setting_bool(Some(r)))
-        .unwrap_or(false);
-    let season = q
-        .season
-        .as_deref()
-        .map(setting_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| current_season.clone());
-    if !valid_season_id(&season) {
-        return Err(AppError::bad_request("无效的赛季 ID"));
-    }
-    let season_name = settings
-        .get("seasons")
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|v| {
-            v.get(&season)
-                .and_then(|s| s.get("name"))
-                .and_then(|n| n.as_str())
-                .map(str::to_string)
-        });
-    let tournament_name = settings
-        .get("tournament_name")
-        .map(|s| setting_str(s))
-        .unwrap_or_default();
+    let ctx = TournamentContext::load(&state).await?;
+    let stage = ctx.stage();
+    let visible = ctx.mappool_visible();
+    // 无 season 参数时回退到当前赛季（与 rules 接口一致）
+    let season_param = q.season.as_deref().map(setting_str);
+    let season =
+        parse_season_param(season_param.as_deref())?.unwrap_or_else(|| ctx.season().to_string());
+    let season_name = ctx.season_name(&season);
+    let tournament_name = ctx.tournament_name();
 
     if !visible {
         return Ok(ok(json!({
@@ -862,8 +786,11 @@ async fn bot_mappool(
             .collect()
     };
 
-    let site = state.config.frontend_url.trim_end_matches('/');
-    let mappool_url = format!("{site}/mappool?season={}", crate::auth::url_encode(&season));
+    let mappool_url = format!(
+        "{}/mappool?season={}",
+        ctx.site(),
+        crate::auth::url_encode(&season)
+    );
 
     Ok(ok(json!({
         "visible": true,
@@ -992,7 +919,7 @@ async fn bot_player(
 
     let room_time_by_id: HashMap<i32, chrono::NaiveDateTime> =
         rooms.iter().map(|r| (r.id, r.match_time)).collect();
-    let room_by_id: HashMap<i32, Value> = rooms.into_iter().map(|r| (r.id, r.to_json())).collect();
+    let room_by_id: HashMap<i32, Value> = crate::rooms::load_rooms_json_map(&state).await?;
     let available: Vec<Value> = matchups
         .iter()
         .filter(|m| m.status == MatchupStatus::Available)
@@ -1109,19 +1036,9 @@ async fn bot_schedules(
         None => None,
     };
     let limit = q.limit.unwrap_or(30).clamp(1, 100);
-    let season = q
-        .season
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-        .map(|s| s.to_ascii_lowercase());
-    if let Some(season) = &season {
-        if !valid_season_id(season) {
-            return Err(AppError::bad_request("无效的赛季 ID"));
-        }
-    }
+    let season = parse_season_param(q.season.as_deref())?;
 
-    let (schedules, rooms) = run_db(&state.pool, move |conn| {
+    let schedules = run_db(&state.pool, move |conn| {
         let mut query = match_schedules::table.into_boxed();
         if let Some(statuses) = statuses {
             query = query.filter(match_schedules::status.eq_any(statuses));
@@ -1129,33 +1046,33 @@ async fn bot_schedules(
         if let Some(season) = season {
             query = query.filter(match_schedules::season.eq(season));
         }
-        let schedules = query
+        query
             .order(match_schedules::created_at.desc())
             .limit(limit)
             .load::<MatchSchedule>(conn)
-            .map_err(AppError::from)?;
-        let rooms = match_rooms::table
-            .load::<MatchRoom>(conn)
-            .map_err(AppError::from)?;
-        Ok::<_, AppError>((schedules, rooms))
+            .map_err(AppError::from)
     })
     .await?;
 
-    let room_by_id: HashMap<i32, &MatchRoom> = rooms.iter().map(|r| (r.id, r)).collect();
+    let room_by_id: HashMap<i32, Value> = crate::rooms::load_rooms_json_map(&state).await?;
     let list: Vec<Value> = schedules
         .iter()
         .map(|s| {
             let room = room_by_id.get(&s.room_id);
+            let round_number = room.and_then(|r| r["roundNumber"].as_i64()).unwrap_or(0) as i32;
+            // MatchRoom::to_json 的 matchTime 是 RFC3339，转回原来的 "%Y-%m-%d %H:%M" 展示格式
+            let match_time = room
+                .and_then(|r| r["matchTime"].as_str())
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .map(|dt| dt.naive_utc().format("%Y-%m-%d %H:%M").to_string());
             json!({
                 "id": s.id,
                 "season": s.season,
                 "roomId": s.room_id,
-                "roomName": room.map(|r| r.room_name.clone()).unwrap_or_default(),
-                "roundNumber": room.map(|r| r.round_number).unwrap_or(0),
-                "roundLabel": room
-                    .map(|r| round_label(r.round_number))
-                    .unwrap_or("Stage"),
-                "matchTime": room.map(|r| r.match_time.format("%Y-%m-%d %H:%M").to_string()),
+                "roomName": room.map(|r| r["roomName"].as_str().unwrap_or("")).unwrap_or(""),
+                "roundNumber": round_number,
+                "roundLabel": round_label(round_number),
+                "matchTime": match_time,
                 "player1": { "osuId": s.player1_osu_id, "username": s.player1_username },
                 "player2": { "osuId": s.player2_osu_id, "username": s.player2_username },
                 "redScore": s.red_score,
@@ -1199,15 +1116,12 @@ async fn bot_record_score(
     let user = resolve_bound_user(&state, &body.platform, &body.platform_user_id).await?;
     require_admin(&user)?;
 
-    let schedule_id =
-        i32::try_from(body.schedule_id).map_err(|_| AppError::bad_request("无效的赛程ID"))?;
+    let schedule_id = crate::util::parse_id(body.schedule_id, "赛程ID")?;
     if !(0..=99).contains(&body.red_score) || !(0..=99).contains(&body.blue_score) {
         return Err(AppError::bad_request("比分必须在 0-99 之间"));
     }
-    let red_score =
-        i32::try_from(body.red_score).map_err(|_| AppError::bad_request("无效的红方比分"))?;
-    let blue_score =
-        i32::try_from(body.blue_score).map_err(|_| AppError::bad_request("无效的蓝方比分"))?;
+    let red_score = crate::util::parse_id(body.red_score, "红方比分")?;
+    let blue_score = crate::util::parse_id(body.blue_score, "蓝方比分")?;
     let status = match body
         .status
         .as_deref()
@@ -1219,17 +1133,7 @@ async fn bot_record_score(
         }
         None => ScheduleStatus::Completed,
     };
-    let season = body
-        .season
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase());
-    if let Some(season) = &season {
-        if !valid_season_id(season) {
-            return Err(AppError::bad_request("无效的赛季 ID"));
-        }
-    }
+    let season = parse_season_param(body.season.as_deref())?;
 
     let now = Utc::now().naive_utc();
     let (schedule, room) = run_db(&state.pool, move |conn| {
@@ -1302,11 +1206,11 @@ async fn bot_book(
 ) -> ApiResult<Json<Value>> {
     let user = resolve_bound_user(&state, &body.platform, &body.platform_user_id).await?;
     ensure_can_book(&user)?;
-    let room_id = i32::try_from(body.room_id).map_err(|_| AppError::bad_request("无效的房间ID"))?;
+    let room_id = crate::util::parse_id(body.room_id, "房间ID")?;
 
     // 指定了对战：校验归属与状态；未指定：自动选择唯一一场可预约对战
     let matchup = if let Some(id) = body.matchup_id {
-        let id = i32::try_from(id).map_err(|_| AppError::bad_request("无效的对战ID"))?;
+        let id = crate::util::parse_id(id, "对战ID")?;
         let osu_id = user.osu_id.clone();
         let matchup = run_db(&state.pool, move |conn| {
             player_matchups::table
@@ -1329,14 +1233,7 @@ async fn bot_book(
         if list.is_empty() {
             return Err(AppError::bad_request("当前没有可预约的对战"));
         }
-        let rooms = run_db(&state.pool, |conn| {
-            match_rooms::table
-                .load::<MatchRoom>(conn)
-                .map_err(AppError::from)
-        })
-        .await?;
-        let room_by_id: HashMap<i32, Value> =
-            rooms.into_iter().map(|r| (r.id, r.to_json())).collect();
+        let room_by_id: HashMap<i32, Value> = crate::rooms::load_rooms_json_map(&state).await?;
         return Ok(ok_msg(
             "请先确认对战安排（红方=player1，蓝方=player2），然后带上 matchupId 再预约",
             json!({
@@ -1389,8 +1286,7 @@ async fn bot_respond(
         return Err(AppError::bad_request("action 只能是 accept 或 decline"));
     }
     let user = resolve_bound_user(&state, &body.platform, &body.platform_user_id).await?;
-    let message_id =
-        i32::try_from(body.message_id).map_err(|_| AppError::bad_request("无效的消息ID"))?;
+    let message_id = crate::util::parse_id(body.message_id, "消息ID")?;
     let message = load_message(&state, message_id).await?;
     apply_message_action(&state, &message, &user.osu_id, &body.action).await?;
 
@@ -1456,7 +1352,7 @@ async fn create_bot_bind_code(
     tracing::info!("bot bind code issued for osu_id={}", user.osu_id);
     Ok(ok(json!({
         "code": code,
-        "expiresAt": expires_at.and_utc().to_rfc3339(),
+        "expiresAt": crate::util::ts(expires_at),
         "ttlMinutes": BIND_CODE_TTL_MINUTES,
         "command": format!("/bind {code}"),
     })))
@@ -1560,6 +1456,82 @@ fn upsert_binding(
     Ok(())
 }
 
+// ============ 绑定码 / 绑定链接兑换的公共核心 ============
+
+/// 兑换记录的最小公共视图（bot_bind_codes 与 bot_bind_links 都能提供）。
+struct RedeemRecord {
+    id: i32,
+    used_at: Option<chrono::NaiveDateTime>,
+    expires_at: chrono::NaiveDateTime,
+    osu_id: String,
+    platform: String,
+    platform_user_id: String,
+    display_name: Option<String>,
+}
+
+/// 两条兑换链路各自的错误文案与状态码，保持原有响应不变。
+struct RedeemLabels<'a> {
+    invalid: (StatusCode, &'a str),
+    used: &'a str,
+    expired: &'a str,
+    user_missing: (StatusCode, &'a str),
+    raced: &'a str,
+}
+
+struct RedeemedBinding {
+    user: User,
+    platform: String,
+    platform_user_id: String,
+}
+
+/// 公共兑换流程：取记录 → used/expired 校验 → 查用户 → upsert_binding → 条件标记已用。
+/// `load` / `mark_used` 由调用方提供，因为两张表的查询与更新不同。
+fn redeem_binding<F, G>(
+    conn: &mut PgConnection,
+    now: chrono::NaiveDateTime,
+    load: F,
+    mark_used: G,
+    labels: RedeemLabels<'_>,
+) -> Result<RedeemedBinding, AppError>
+where
+    F: FnOnce(&mut PgConnection) -> Result<Option<RedeemRecord>, AppError>,
+    G: FnOnce(&mut PgConnection, i32, chrono::NaiveDateTime) -> Result<usize, AppError>,
+{
+    let record = load(conn)?.ok_or_else(|| AppError::new(labels.invalid.0, labels.invalid.1))?;
+    if record.used_at.is_some() {
+        return Err(AppError::bad_request(labels.used));
+    }
+    if record.expires_at <= now {
+        return Err(AppError::bad_request(labels.expired));
+    }
+    let user = users::table
+        .filter(users::osu_id.eq(&record.osu_id))
+        .first::<User>(conn)
+        .optional()?
+        .ok_or_else(|| AppError::new(labels.user_missing.0, labels.user_missing.1))?;
+
+    upsert_binding(
+        conn,
+        &record.platform,
+        &record.platform_user_id,
+        record.display_name.clone(),
+        &record.osu_id,
+        now,
+    )?;
+
+    // 带 used_at IS NULL 条件，避免同一码/链接并发兑换
+    let marked = mark_used(conn, record.id, now)?;
+    if marked == 0 {
+        return Err(AppError::bad_request(labels.raced));
+    }
+
+    Ok(RedeemedBinding {
+        user,
+        platform: record.platform,
+        platform_user_id: record.platform_user_id,
+    })
+}
+
 #[derive(Deserialize)]
 struct BindBody {
     platform: String,
@@ -1587,46 +1559,44 @@ async fn bot_bind(
 
     let result = run_db(&state.pool, move |conn| {
         conn.transaction::<_, AppError, _>(|conn| {
-            let code_row = bot_bind_codes::table
-                .filter(bot_bind_codes::code_hash.eq(&code_hash))
-                .first::<BotBindCode>(conn)
-                .optional()?
-                .ok_or_else(|| AppError::bad_request("绑定码无效"))?;
-            if code_row.used_at.is_some() {
-                return Err(AppError::bad_request("绑定码已使用，请重新生成"));
-            }
-            if code_row.expires_at <= now {
-                return Err(AppError::bad_request("绑定码已过期，请重新生成"));
-            }
-            let user = users::table
-                .filter(users::osu_id.eq(&code_row.osu_id))
-                .first::<User>(conn)
-                .optional()?
-                .ok_or_else(|| AppError::not_found("绑定的选手不存在"))?;
-
-            upsert_binding(
+            let redeemed = redeem_binding(
                 conn,
-                &platform,
-                &platform_user_id,
-                display_name,
-                &code_row.osu_id,
                 now,
+                |conn: &mut PgConnection| -> Result<Option<RedeemRecord>, AppError> {
+                    let row = bot_bind_codes::table
+                        .filter(bot_bind_codes::code_hash.eq(&code_hash))
+                        .first::<BotBindCode>(conn)
+                        .optional()?;
+                    Ok(row.map(|r| RedeemRecord {
+                        id: r.id,
+                        used_at: r.used_at,
+                        expires_at: r.expires_at,
+                        osu_id: r.osu_id,
+                        platform: platform.clone(),
+                        platform_user_id: platform_user_id.clone(),
+                        display_name: display_name.clone(),
+                    }))
+                },
+                |conn: &mut PgConnection, id: i32, now| -> Result<usize, AppError> {
+                    diesel::update(bot_bind_codes::table.find(id))
+                        .filter(bot_bind_codes::used_at.is_null())
+                        .set(bot_bind_codes::used_at.eq(now))
+                        .execute(conn)
+                        .map_err(AppError::from)
+                },
+                RedeemLabels {
+                    invalid: (StatusCode::BAD_REQUEST, "绑定码无效"),
+                    used: "绑定码已使用，请重新生成",
+                    expired: "绑定码已过期，请重新生成",
+                    user_missing: (StatusCode::NOT_FOUND, "绑定的选手不存在"),
+                    raced: "绑定码已被使用，请重新生成",
+                },
             )?;
-
-            // 带 used_at IS NULL 条件，避免同一绑定码并发兑换
-            let marked = diesel::update(bot_bind_codes::table.find(code_row.id))
-                .filter(bot_bind_codes::used_at.is_null())
-                .set(bot_bind_codes::used_at.eq(now))
-                .execute(conn)?;
-            if marked == 0 {
-                return Err(AppError::bad_request("绑定码已被使用，请重新生成"));
-            }
-
             Ok(json!({
-                "osuId": user.osu_id,
-                "username": user.username,
-                "platform": platform,
-                "platformUserId": platform_user_id,
+                "osuId": redeemed.user.osu_id,
+                "username": redeemed.user.username,
+                "platform": redeemed.platform,
+                "platformUserId": redeemed.platform_user_id,
             }))
         })
     })
@@ -1706,7 +1676,7 @@ async fn create_bot_bind_link(
     );
     Ok(ok(json!({
         "url": format!("{frontend}/bind#token={token}"),
-        "expiresAt": expires_at.and_utc().to_rfc3339(),
+        "expiresAt": crate::util::ts(expires_at),
         "ttlMinutes": BIND_CODE_TTL_MINUTES,
     })))
 }
@@ -1764,7 +1734,7 @@ async fn inspect_bot_bind_link(
         "platform": link.platform,
         "platformUserId": link.platform_user_id,
         "displayName": link.display_name,
-        "expiresAt": link.expires_at.and_utc().to_rfc3339(),
+        "expiresAt": crate::util::ts(link.expires_at),
         "osuId": user.osu_id,
         "username": user.username,
         "alreadyBound": already_bound,
@@ -1783,47 +1753,44 @@ async fn confirm_bot_bind_link(
 
     let result = run_db(&state.pool, move |conn| {
         conn.transaction::<_, AppError, _>(|conn| {
-            let link = bot_bind_links::table
-                .filter(bot_bind_links::token_hash.eq(&token_hash))
-                .first::<BotBindLink>(conn)
-                .optional()?
-                .ok_or_else(|| AppError::not_found("绑定链接无效"))?;
-            if link.used_at.is_some() {
-                return Err(AppError::bad_request("绑定链接已使用，请重新获取"));
-            }
-            if link.expires_at <= now {
-                return Err(AppError::bad_request(
-                    "绑定链接已过期，请在私聊重新发送 /bind",
-                ));
-            }
-            let db_user = users::table
-                .filter(users::osu_id.eq(&osu_id))
-                .first::<User>(conn)
-                .optional()?
-                .ok_or_else(|| AppError::unauthorized("用户不存在，请重新登录"))?;
-
-            upsert_binding(
+            let redeemed = redeem_binding(
                 conn,
-                &link.platform,
-                &link.platform_user_id,
-                link.display_name.clone(),
-                &osu_id,
                 now,
+                |conn: &mut PgConnection| -> Result<Option<RedeemRecord>, AppError> {
+                    let row = bot_bind_links::table
+                        .filter(bot_bind_links::token_hash.eq(&token_hash))
+                        .first::<BotBindLink>(conn)
+                        .optional()?;
+                    Ok(row.map(|r| RedeemRecord {
+                        id: r.id,
+                        used_at: r.used_at,
+                        expires_at: r.expires_at,
+                        osu_id: osu_id.clone(),
+                        platform: r.platform,
+                        platform_user_id: r.platform_user_id,
+                        display_name: r.display_name,
+                    }))
+                },
+                |conn: &mut PgConnection, id: i32, now| -> Result<usize, AppError> {
+                    diesel::update(bot_bind_links::table.find(id))
+                        .filter(bot_bind_links::used_at.is_null())
+                        .set(bot_bind_links::used_at.eq(now))
+                        .execute(conn)
+                        .map_err(AppError::from)
+                },
+                RedeemLabels {
+                    invalid: (StatusCode::NOT_FOUND, "绑定链接无效"),
+                    used: "绑定链接已使用，请重新获取",
+                    expired: "绑定链接已过期，请在私聊重新发送 /bind",
+                    user_missing: (StatusCode::UNAUTHORIZED, "用户不存在，请重新登录"),
+                    raced: "绑定链接已被使用",
+                },
             )?;
-
-            let marked = diesel::update(bot_bind_links::table.find(link.id))
-                .filter(bot_bind_links::used_at.is_null())
-                .set(bot_bind_links::used_at.eq(now))
-                .execute(conn)?;
-            if marked == 0 {
-                return Err(AppError::bad_request("绑定链接已被使用"));
-            }
-
             Ok(json!({
-                "osuId": db_user.osu_id,
-                "username": db_user.username,
-                "platform": link.platform,
-                "platformUserId": link.platform_user_id,
+                "osuId": redeemed.user.osu_id,
+                "username": redeemed.user.username,
+                "platform": redeemed.platform,
+                "platformUserId": redeemed.platform_user_id,
             }))
         })
     })

@@ -60,8 +60,7 @@ async fn handle_message_action(
     if !matches!(body.action.as_str(), "read" | "accept" | "decline") {
         return Err(AppError::bad_request("无效的操作类型"));
     }
-    let message_id =
-        i32::try_from(body.message_id).map_err(|_| AppError::bad_request("无效的消息ID"))?;
+    let message_id = crate::util::parse_id(body.message_id, "消息ID")?;
 
     let message = load_message(&state, message_id).await?;
     apply_message_action(&state, &message, &user.osu_id, &body.action).await?;
@@ -173,7 +172,7 @@ pub(crate) async fn insert_schedule_from_matchup(
     let p1u = mu.player1_username.clone();
     let p2 = mu.player2_osu_id.clone();
     let p2u = mu.player2_username.clone();
-    let season = crate::routes::schedules_routes::current_season(state).await?;
+    let season = crate::settings::current_season(state).await?;
     run_db(&state.pool, move |conn| {
         let now = Utc::now().naive_utc();
         diesel::insert_into(match_schedules::table)

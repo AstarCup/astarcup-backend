@@ -51,7 +51,11 @@ fn display_score(
             "countMiss": score["statistics"]["miss"],
         },
         "pp": score["pp"],
-        "endedAt": score["ended_at"],
+        // 统一输出 endedAt：兼容 DB 路径已有的 endedAt 与 osu API 原始的 ended_at
+        "endedAt": score["endedAt"]
+            .as_str()
+            .map(|s| json!(s))
+            .unwrap_or_else(|| score["ended_at"].clone()),
         "position": position,
         "beatmapId": beatmap_id,
         "beatmapsetId": beatmapset_id,
@@ -69,16 +73,20 @@ fn parse_date_filter(v: &Option<String>) -> Option<chrono::DateTime<chrono::Utc>
     })
 }
 
+/// 过滤统一在 DisplayScore（display_score 的输出）上执行：
+/// 只读取 `endedAt` / `passed`；若拿到的是 osu API 原始分数对象，则回退到 `ended_at`。
+/// 调用方必须在 display_score 之后调用本函数。
 fn apply_filters(
     score: &Value,
     start: &Option<String>,
     end: &Option<String>,
     only_valid: bool,
 ) -> bool {
+    let ended_at_str = score["endedAt"]
+        .as_str()
+        .or_else(|| score["ended_at"].as_str());
     if start.is_some() || end.is_some() {
-        let ended_at = score["ended_at"]
-            .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+        let ended_at = ended_at_str.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
         let Some(ended_at) = ended_at else {
             return false;
         };
@@ -93,8 +101,7 @@ fn apply_filters(
             }
         }
     }
-    if only_valid && !(score["passed"].as_bool().unwrap_or(false) && score["ended_at"].is_string())
-    {
+    if only_valid && !(score["passed"].as_bool().unwrap_or(false) && ended_at_str.is_some()) {
         return false;
     }
     true
@@ -102,10 +109,13 @@ fn apply_filters(
 
 fn sort_and_rank(mut scores: Vec<Value>) -> Vec<Value> {
     scores.sort_by(|a, b| {
-        b["total_score"]
-            .as_i64()
-            .unwrap_or(0)
-            .cmp(&a["total_score"].as_i64().unwrap_or(0))
+        let score = |s: &Value| {
+            s["totalScore"]
+                .as_i64()
+                .or_else(|| s["total_score"].as_i64())
+                .unwrap_or(0)
+        };
+        score(b).cmp(&score(a))
     });
     for (i, s) in scores.iter_mut().enumerate() {
         s["position"] = json!(i + 1);
@@ -185,7 +195,7 @@ async fn rooms_scores(
     let mut rooms_data: Vec<Value> = Vec::new();
     let mut db_room_ids: Vec<i32> = Vec::new();
     for rid in &body.room_ids {
-        let rid_i = i32::try_from(*rid).unwrap_or(-1);
+        let rid_i = crate::util::parse_id(*rid, "房间ID").unwrap_or(-1);
         let result = crate::db::run_db(&state.pool, move |conn| {
             let room = match_rooms::table
                 .find(rid_i)
@@ -229,12 +239,13 @@ async fn rooms_scores(
                     "username": s.player_username,
                     "totalScore": s.score,
                     "passed": true,
-                    "endedAt": s.updated_at.and_utc().to_rfc3339(),
+                    "endedAt": crate::util::ts(s.updated_at),
                 });
-                if !apply_filters(&score, &body.start_date, &body.end_date, body.only_valid) {
+                let mut ds = display_score(&score, 1, *rid, &room_name, None, None, None);
+                // 必须在 display_score 之后过滤：apply_filters 只认 DisplayScore 的 endedAt/passed
+                if !apply_filters(&ds, &body.start_date, &body.end_date, body.only_valid) {
                     continue;
                 }
-                let mut ds = display_score(&score, 1, *rid, &room_name, None, None, None);
                 ds["user_id"] = json!(s.player_osu_id);
                 all_scores.push(ds);
             }

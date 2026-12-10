@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::error::{ApiResult, AppError, ok};
 use crate::state::AppState;
-use crate::util::storage_path;
+use crate::util::{parse_replay_filename, read_dir_entries, storage_path};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -64,10 +64,7 @@ async fn upload_replay(
         return Err(AppError::bad_request("参数缺失"));
     }
     // 回放上传权限 = 管理员
-    let permissions = crate::routes::users_routes::permissions_json(&state, &user_id).await?;
-    if !permissions["isadmin"].as_bool().unwrap_or(false) {
-        return Err(AppError::forbidden("无权限"));
-    }
+    crate::permissions::require_admin_osu_msg(&state, &user_id, "无权限").await?;
 
     let abs = storage_path(&state.config, &filename)?;
     if let Some(parent) = abs.parent() {
@@ -106,10 +103,7 @@ async fn delete_replay(
         .user_id
         .or(body.user_id_alias)
         .unwrap_or_else(|| user.osu_id.clone());
-    let permissions = crate::routes::users_routes::permissions_json(&state, &operator).await?;
-    if !permissions["isadmin"].as_bool().unwrap_or(false) {
-        return Err(AppError::forbidden("无权限"));
-    }
+    crate::permissions::require_admin_osu_msg(&state, &operator, "无权限").await?;
     let abs = storage_path(&state.config, &filename)?;
     match tokio::fs::remove_file(&abs).await {
         Ok(_) => Ok(Json(json!({ "success": true, "data": null }))),
@@ -142,25 +136,17 @@ async fn archive(
         if !abs_dir.exists() {
             continue;
         }
-        let mut entries = tokio::fs::read_dir(&abs_dir)
-            .await
-            .map_err(|e| AppError::internal(format!("读取目录失败: {e}")))?;
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .map_err(|e| AppError::internal(format!("读取目录失败: {e}")))?
-        {
+        for entry in read_dir_entries(&abs_dir).await? {
             let name = entry.file_name().to_string_lossy().to_string();
             if !name.to_lowercase().ends_with(".osr") {
                 continue;
             }
-            let parts: Vec<&str> = name.split('_').collect();
-            if parts.len() < 4 {
+            let Some(info) = parse_replay_filename(&name) else {
                 continue;
-            }
-            let mod_position = parts[0].to_string();
-            let bid = parts[1].to_string();
-            let username = parts[3].trim_end_matches(".osr").to_string();
+            };
+            let mod_position = info.mod_position;
+            let bid = info.beatmap_id;
+            let username = info.username;
             let bytes = tokio::fs::read(entry.path())
                 .await
                 .map_err(|e| AppError::internal(format!("读取回放失败: {e}")))?;
@@ -170,10 +156,7 @@ async fn archive(
             } else {
                 mod_position
             };
-            files_by_mod
-                .entry(key)
-                .or_default()
-                .push((new_name, bytes));
+            files_by_mod.entry(key).or_default().push((new_name, bytes));
         }
     }
     if files_by_mod.is_empty() {
@@ -225,14 +208,7 @@ async fn replay_dirs(
         let base = storage_path(&state.config, season)?;
         let mut dirs = Vec::new();
         if base.exists() {
-            let mut entries = tokio::fs::read_dir(&base)
-                .await
-                .map_err(|e| AppError::internal(format!("读取目录失败: {e}")))?;
-            while let Some(entry) = entries
-                .next_entry()
-                .await
-                .map_err(|e| AppError::internal(format!("读取目录失败: {e}")))?
-            {
+            for entry in read_dir_entries(&base).await? {
                 if entry.path().is_dir() {
                     let name = entry.file_name().to_string_lossy().to_string();
                     dirs.push((name, entry.path()));
@@ -260,25 +236,17 @@ async fn uploaded(
         if !abs_dir.exists() {
             continue;
         }
-        let mut entries = tokio::fs::read_dir(&abs_dir)
-            .await
-            .map_err(|e| AppError::internal(format!("读取目录失败: {e}")))?;
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .map_err(|e| AppError::internal(format!("读取目录失败: {e}")))?
-        {
+        for entry in read_dir_entries(&abs_dir).await? {
             let name = entry.file_name().to_string_lossy().to_string();
-            let parts: Vec<&str> = name.split('_').collect();
-            if parts.len() < 4 {
+            let Some(info) = parse_replay_filename(&name) else {
                 continue;
-            }
-            let bid = parts[1];
-            let username = parts[3].trim_end_matches(".osr");
+            };
+            let bid = info.beatmap_id;
+            let username = info.username;
             let key = format!("{season}/{cat}/{bid}");
             let list = uploaded_users.entry(key).or_insert_with(|| json!([]));
             if let Some(arr) = list.as_array_mut() {
-                if !arr.iter().any(|v| v.as_str() == Some(username)) {
+                if !arr.iter().any(|v| v.as_str() == Some(username.as_str())) {
                     arr.push(json!(username));
                 }
             }

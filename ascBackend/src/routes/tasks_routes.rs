@@ -90,8 +90,7 @@ async fn update_task(
                 scheduled_tasks::enabled.eq(body.enabled.unwrap_or(target.enabled)),
                 scheduled_tasks::interval_secs
                     .eq(body.interval_secs.unwrap_or(target.interval_secs)),
-                scheduled_tasks::start_time
-                    .eq(body.start_time.unwrap_or(target.start_time)),
+                scheduled_tasks::start_time.eq(body.start_time.unwrap_or(target.start_time)),
                 scheduled_tasks::run_amount.eq(body.run_amount.unwrap_or(target.run_amount)),
                 scheduled_tasks::params.eq(body.params.unwrap_or(target.params)),
                 scheduled_tasks::updated_at.eq(Utc::now().naive_utc()),

@@ -18,13 +18,18 @@ mod db;
 mod enums;
 mod error;
 mod glibc_compat;
+mod http_util;
 mod models;
+mod mods;
 mod osu_client;
+mod permissions;
 mod proxy;
 mod referee;
+mod rooms;
 mod routes;
 mod scheduler;
 mod schema;
+mod settings;
 mod state;
 mod util;
 

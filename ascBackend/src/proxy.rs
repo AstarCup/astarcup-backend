@@ -32,7 +32,11 @@ pub fn apply(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     };
     match reqwest::Proxy::all(&p.url) {
         Ok(mut proxy) => {
-            if let Some(no_proxy) = p.no_proxy.as_deref().and_then(reqwest::NoProxy::from_string) {
+            if let Some(no_proxy) = p
+                .no_proxy
+                .as_deref()
+                .and_then(reqwest::NoProxy::from_string)
+            {
                 proxy = proxy.no_proxy(Some(no_proxy));
             }
             builder.proxy(proxy)

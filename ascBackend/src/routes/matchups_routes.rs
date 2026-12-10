@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use crate::db::run_db;
 use crate::enums::MatchupStatus;
 use crate::error::{ApiResult, AppError, ok_msg};
-use crate::models::{MatchRoom, PlayerMatchup};
-use crate::schema::{match_rooms, player_matchups};
+use crate::models::PlayerMatchup;
+use crate::schema::player_matchups;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -40,14 +40,10 @@ async fn list_matchups(
     user: crate::auth::SessionUser,
     Query(q): Query<MatchupsQuery>,
 ) -> ApiResult<Json<Value>> {
-    let permissions = crate::routes::users_routes::permissions_json(&state, &user.osu_id).await?;
-    let is_admin = permissions["isadmin"].as_bool().unwrap_or(false);
-    let season_filter = q
-        .season
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "all");
+    let is_admin = crate::permissions::is_admin_osu(&state, &user.osu_id).await?;
+    let season_filter = crate::settings::parse_season_param(q.season.as_deref())?;
 
-    let (matchups, rooms) = run_db(&state.pool, move |conn| {
+    let matchups = run_db(&state.pool, move |conn| {
         let mut query = if is_admin {
             player_matchups::table.into_boxed()
         } else {
@@ -62,18 +58,13 @@ async fn list_matchups(
         if let Some(s) = season_filter {
             query = query.filter(player_matchups::season.eq(s));
         }
-        let matchups = query
+        query
             .order(player_matchups::created_at.desc())
             .load::<PlayerMatchup>(conn)
-            .map_err(AppError::from)?;
-        let rooms = match_rooms::table
-            .load::<MatchRoom>(conn)
-            .map_err(AppError::from)?;
-        Ok((matchups, rooms))
+            .map_err(AppError::from)
     })
     .await?;
-    let room_by_id: std::collections::HashMap<i32, Value> =
-        rooms.into_iter().map(|r| (r.id, r.to_json())).collect();
+    let room_by_id = crate::rooms::load_rooms_json_map(&state).await?;
 
     let matchups_json: Vec<Value> = matchups
         .iter()
@@ -116,7 +107,7 @@ async fn create_matchup(
     // 赛季：显式传入优先，否则落当前赛季
     let season = match body.season.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => s.to_ascii_lowercase(),
-        _ => crate::routes::schedules_routes::current_season(&state).await?,
+        _ => crate::settings::current_season(&state).await?,
     };
     let matchup = run_db(&state.pool, move |conn| {
         let now = Utc::now().naive_utc();

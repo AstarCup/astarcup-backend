@@ -3,9 +3,11 @@ use diesel::prelude::*;
 use serde_json::{Value, json};
 
 use crate::db::{DbPool, run_db};
+use crate::enums::normalize_stage;
 use crate::models::MapSelection;
+use crate::mods::mod_acronym;
 use crate::referee::service::RefereeService;
-use crate::schema::{map_selections, match_schedules, season_rules, tournament_settings};
+use crate::schema::{map_selections, match_schedules, season_rules};
 
 /// 会话内状态：图池上下文与 ban/pick 记录
 #[derive(Default)]
@@ -29,21 +31,6 @@ pub struct ToolCtx<'a> {
     pub svc: &'a RefereeService,
     pub pool: &'a DbPool,
     pub http: &'a reqwest::Client,
-}
-
-/// 阶段短码 → 图池 category 存储值
-fn normalize_stage(stage: &str) -> String {
-    let s = stage.trim().to_lowercase();
-    match s.as_str() {
-        "qua" | "qualification" => "qualification".into(),
-        "ro16" => "ro16".into(),
-        "ro32" => "ro32".into(),
-        "qf" | "quarterfinals" => "quarterfinals".into(),
-        "sf" | "semifinals" => "semifinals".into(),
-        "f" | "finals" => "finals".into(),
-        "gf" | "grandfinals" => "grandfinals".into(),
-        _ => s,
-    }
 }
 
 /// 工具定义（OpenAI function calling 格式）
@@ -192,7 +179,7 @@ fn build_mods(map: &Value) -> (Vec<Value>, Vec<Value>) {
         .map(|arr| {
             arr.iter()
                 .filter_map(|m| {
-                    let acronym = m.get("acronym")?.as_str()?.to_uppercase();
+                    let acronym = mod_acronym(m)?;
                     if acronym == "NM" || acronym == "TB" {
                         return None;
                     }
@@ -486,22 +473,11 @@ pub async fn execute(
                 .send()
                 .await
                 .map_err(|e| format!("获取比分失败: {e}"))?;
-            let body: Value = resp
-                .json()
+            let (_, body) = crate::http_util::response_json(resp, "比分")
                 .await
-                .map_err(|e| format!("比分解析失败: {e}"))?;
+                .map_err(|e| e.message)?;
             let scores = body["scores"].as_array().cloned().unwrap_or_default();
-            let lines: Vec<String> = scores
-                .iter()
-                .map(|s| {
-                    format!(
-                        "{} {}分 acc {}%",
-                        s["user"]["username"].as_str().unwrap_or("?"),
-                        s["total_score"].as_i64().unwrap_or(0),
-                        (s["accuracy"].as_f64().unwrap_or(0.0) * 100.0).round() / 100.0,
-                    )
-                })
-                .collect();
+            let lines: Vec<String> = scores.iter().map(crate::util::score_brief_line).collect();
             Ok((json!(lines.join("\n")), None))
         }
 
@@ -549,18 +525,11 @@ pub async fn execute(
         }
 
         "get_settings" => {
-            let pool = ctx.pool.clone();
-            let rows = run_db(&pool, move |conn| {
-                tournament_settings::table
-                    .load::<crate::models::TournamentSetting>(conn)
-                    .map_err(crate::error::AppError::from)
-            })
-            .await
-            .map_err(|e| e.message)?;
-            let map: serde_json::Map<String, Value> = rows
-                .iter()
-                .map(|r| (r.setting_key.clone(), json!(r.setting_value)))
-                .collect();
+            let settings = crate::settings::load_settings_map_from_pool(ctx.pool)
+                .await
+                .map_err(|e| e.message)?;
+            let map: serde_json::Map<String, Value> =
+                settings.into_iter().map(|(k, v)| (k, json!(v))).collect();
             Ok((json!(Value::Object(map)), None))
         }
 
