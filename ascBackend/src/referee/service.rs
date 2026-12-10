@@ -88,6 +88,8 @@ pub struct RefereeService {
     /// client_credentials 客户端（beatmap 查询等公开接口）
     osu: Arc<OsuClient>,
     sessions: tokio::sync::Mutex<HashMap<String, Arc<Session>>>,
+    /// osu! refresh token 一次性轮换：同一时刻只允许一个刷新请求，避免并发重试互相作废
+    token_refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RefereeService {
@@ -103,6 +105,7 @@ impl RefereeService {
             http,
             osu,
             sessions: tokio::sync::Mutex::new(HashMap::new()),
+            token_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -258,8 +261,7 @@ impl RefereeService {
         let refresh = token.refresh_token.clone();
         let scope = REF_OAUTH_SCOPES.to_string();
         run_db(&self.pool, move |conn| {
-            diesel::delete(referee_tokens::table.filter(referee_tokens::osu_id.eq(&uid)))
-                .execute(conn)?;
+            // 用 upsert 代替「删行再插入」：轮换后的新 token 不会因并发请求被旧行覆盖/清空
             diesel::insert_into(referee_tokens::table)
                 .values((
                     referee_tokens::osu_id.eq(&uid),
@@ -269,6 +271,16 @@ impl RefereeService {
                     referee_tokens::expires_at.eq(expires_at),
                     referee_tokens::scope.eq(&scope),
                     referee_tokens::bound_at.eq(now),
+                    referee_tokens::updated_at.eq(now),
+                ))
+                .on_conflict(referee_tokens::osu_id)
+                .do_update()
+                .set((
+                    referee_tokens::username.eq(&uname),
+                    referee_tokens::access_token.eq(&access),
+                    referee_tokens::refresh_token.eq(&refresh),
+                    referee_tokens::expires_at.eq(expires_at),
+                    referee_tokens::scope.eq(&scope),
                     referee_tokens::updated_at.eq(now),
                 ))
                 .execute(conn)?;
@@ -291,6 +303,8 @@ impl RefereeService {
 
     /// 取可用的 access token（过期自动用 refresh_token 续期）
     pub async fn ensure_token(&self, osu_id: &str) -> Result<String, AppError> {
+        // 串行化：等锁期间别的请求可能已经完成轮换，所以拿到锁后重新读一次库
+        let _guard = self.token_refresh_lock.lock().await;
         let row = self
             .load_token(osu_id)
             .await?
@@ -323,9 +337,9 @@ impl RefereeService {
         let (status, body) = response_json(resp, "osu! token").await?;
         if !status.is_success() {
             tracing::warn!("referee token 刷新失败: {body}");
-            return Err(AppError::unauthorized(
-                "osu! 授权已失效，请重新绑定裁判授权",
-            ));
+            return Err(AppError::unauthorized(format!(
+                "osu! 授权已失效，请重新绑定裁判授权（{body}）"
+            )));
         }
         let token: OsuToken = serde_json::from_value(body)
             .map_err(|e| AppError::internal(format!("osu! token 响应格式错误: {e}")))?;
