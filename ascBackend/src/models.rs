@@ -99,6 +99,36 @@ pub struct User {
 }
 
 impl User {
+    /// 公开端点使用：绝不返回 QQ、g0v0 绑定等隐私字段
+    pub fn to_public_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "osuId": self.osu_id,
+            "username": self.username,
+            "registeredAt": ts(self.registered_at),
+            "avatarUrl": self.avatar_url,
+            "pp": self.pp.unwrap_or(0.0),
+            "globalRank": self.global_rank,
+            "countryRank": self.country_rank,
+            "country": self.country,
+            "userGroup": self.user_group.as_str(),
+            "registrationStatus": self.registration_status.as_str(),
+            "season": self.season,
+            "accuracy": self.accuracy,
+            "stamina": self.stamina,
+            "firstSight": self.first_sight,
+            "strategy": self.strategy,
+            "experience": self.experience,
+            "customKey": self.custom_key,
+            "customValue": self.custom_value,
+            "cover": self.cover_url.as_ref().map(|url| json!({
+                "customUrl": self.cover_custom_url,
+                "url": url,
+                "id": self.cover_id,
+            })),
+        })
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.id,
@@ -134,6 +164,24 @@ impl User {
             "updatedAt": ts(self.updated_at),
         })
     }
+}
+
+// ============ ReplayFile（回放哈希存储映射） ============
+
+#[derive(Debug, Queryable, Identifiable, Selectable)]
+#[diesel(table_name = replay_files)]
+pub struct ReplayFile {
+    pub id: i32,
+    pub storage_key: String,
+    pub logical_name: String,
+    pub osu_id: String,
+    pub username: String,
+    pub season: String,
+    pub category: String,
+    pub mod_position: String,
+    pub beatmap_id: String,
+    pub size: i64,
+    pub created_at: NaiveDateTime,
 }
 
 // ============ MatchRoom ============

@@ -17,6 +17,9 @@ use crate::models::{Message, PlayerMatchup};
 use crate::schema::{match_schedules, messages, player_matchups};
 use crate::state::AppState;
 
+/// 无分页参数的列表统一封顶，避免一次性拉走全部历史消息
+const MAX_LIST: i64 = 200;
+
 pub fn router() -> Router<AppState> {
     Router::new().route(
         "/api/messages",
@@ -34,6 +37,7 @@ async fn list_messages(
         messages::table
             .filter(messages::receiver_osu_id.eq(&user.osu_id))
             .order(messages::created_at.desc())
+            .limit(MAX_LIST)
             .load::<Message>(conn)
             .map_err(AppError::from)
     })

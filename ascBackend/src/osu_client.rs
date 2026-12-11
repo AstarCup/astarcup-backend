@@ -11,6 +11,31 @@ use crate::http_util::{
     OSU_API_BASE, OSU_TOKEN_MARGIN_SECS, OSU_TOKEN_URL, response_json, send_bytes, send_json,
 };
 
+/// get_json 只接受站内相对路径；绝对 URL 分支已移除，避免 bearer token 发往任意主机
+fn validate_api_path(path: &str) -> Result<(), AppError> {
+    if !path.starts_with('/') || path.contains("..") {
+        return Err(AppError::bad_request("非法的 osu! API 路径"));
+    }
+    Ok(())
+}
+
+/// get_bytes 也必须限定在 osu! 官方主机（含官方 CDN），且禁止 userinfo
+fn validate_asset_url(url: &str) -> Result<(), AppError> {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| AppError::bad_request("非法的 osu! 资源地址"))?;
+    let trusted = parsed.scheme() == "https"
+        && matches!(
+            parsed.host_str(),
+            Some("osu.ppy.sh" | "assets.ppy.sh" | "a.ppy.sh")
+        )
+        && parsed.username().is_empty()
+        && parsed.password().is_none();
+    if !trusted {
+        return Err(AppError::bad_request("非法的 osu! 资源地址"));
+    }
+    Ok(())
+}
+
 struct CachedToken {
     access_token: String,
     expires_at: Instant,
@@ -82,12 +107,9 @@ impl OsuClient {
 
     /// GET 请求 osu! API v2，返回 JSON
     pub async fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, AppError> {
+        validate_api_path(path)?;
         let token = self.access_token().await?;
-        let url = if path.starts_with("http") {
-            path.to_string()
-        } else {
-            format!("{OSU_API_BASE}{path}")
-        };
+        let url = format!("{OSU_API_BASE}{path}");
         let mut req = self.inner.http.get(&url).bearer_auth(token);
         for (k, v) in query {
             req = req.query(&[(k, v)]);
@@ -101,6 +123,7 @@ impl OsuClient {
 
     /// GET 请求返回原始字节（用于下载 beatmap 文件等）
     pub async fn get_bytes(&self, url: &str, query: &[(&str, &str)]) -> Result<Vec<u8>, AppError> {
+        validate_asset_url(url)?;
         let token = self.access_token().await?;
         let mut req = self.inner.http.get(url).bearer_auth(token);
         for (k, v) in query {

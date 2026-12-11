@@ -14,6 +14,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 mod agent;
 mod auth;
 mod config;
+mod crypto;
 mod db;
 mod enums;
 mod error;
@@ -27,6 +28,7 @@ mod proxy;
 mod referee;
 mod rooms;
 mod routes;
+mod security;
 mod scheduler;
 mod schema;
 mod settings;
@@ -53,7 +55,7 @@ async fn log_request(State(state): State<AppState>, req: Request, next: Next) ->
         .and_then(|raw| {
             raw.split(';')
                 .map(|p| p.trim())
-                .find_map(|p| p.strip_prefix(&format!("{}=", auth::SESSION_COOKIE)))
+                .find_map(|p| p.strip_prefix(&format!("{}=", auth::cookie_name(&state.config))))
         })
         .and_then(|token| auth::verify_token(&state.config, token).ok())
         .map(|claims| claims.username)
@@ -64,7 +66,7 @@ async fn log_request(State(state): State<AppState>, req: Request, next: Next) ->
         ip,
         username,
         method,
-        uri,
+        crate::security::redact_uri(&uri),
         response.status(),
         start.elapsed().as_millis()
     );
@@ -97,9 +99,14 @@ async fn main() {
     let config = Arc::new(Config::from_env());
     let pool = db::init_pool();
 
-    let http = proxy::apply(reqwest::Client::builder().user_agent("astarcup-backend/1.0"))
-        .build()
-        .expect("构建 HTTP 客户端失败");
+    let http = proxy::apply(
+        reqwest::Client::builder()
+            .user_agent("astarcup-backend/1.0")
+            .timeout(std::time::Duration::from_secs(15))
+            .connect_timeout(std::time::Duration::from_secs(5)),
+    )
+    .build()
+    .expect("构建 HTTP 客户端失败");
     let osu = Arc::new(osu_client::OsuClient::new(http.clone(), &config));
     let referee = Arc::new(referee::RefereeService::new(
         pool.clone(),
@@ -145,6 +152,31 @@ async fn main() {
         referee,
         agent,
     };
+
+    // 后台任务：每小时清理过期会话记录，避免 user_sessions 无限增长
+    {
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                ticker.tick().await;
+                let pool = bg_state.pool.clone();
+                let _ = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+                    use diesel::prelude::*;
+                    let mut conn = pool.get().map_err(|e| e.to_string())?;
+                    diesel::delete(
+                        crate::schema::user_sessions::table.filter(
+                            crate::schema::user_sessions::expires_at
+                                .lt(chrono::Utc::now().naive_utc()),
+                        ),
+                    )
+                    .execute(&mut conn)
+                    .map_err(|e| e.to_string())
+                })
+                .await;
+            }
+        });
+    }
 
     // 后台任务：每分钟把距开赛不足 2 小时的房间自动置为 closed
     {

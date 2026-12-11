@@ -14,10 +14,22 @@ use crate::enums::{RegistrationStatus, UserGroup};
 use crate::error::AppError;
 use crate::http_util::{OSU_ME_URL, OSU_TOKEN_URL, response_json};
 use crate::models::User;
-use crate::schema::users;
+use crate::schema::{user_sessions, users};
 use crate::state::AppState;
 
 pub const SESSION_COOKIE: &str = "astra_session";
+const HOST_COOKIE: &str = "__Host-astra_session";
+pub const JWT_ISSUER: &str = "astracup";
+pub const JWT_AUDIENCE: &str = "astracup-web";
+
+/// 未配置 Cookie Domain 时使用 `__Host-` 前缀（强制 Secure + Path=/ + 无 Domain）
+pub fn cookie_name(cfg: &Config) -> &str {
+    if cfg.cookie_domain.is_empty() {
+        HOST_COOKIE
+    } else {
+        SESSION_COOKIE
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Claims {
@@ -26,36 +38,120 @@ pub struct Claims {
     pub username: String,
     #[serde(rename = "avatar_url", default)]
     pub avatar_url: String,
+    /// 会话 ID：对应 user_sessions 表，退出登录即时吊销
+    pub jti: String,
+    pub iss: String,
+    pub aud: String,
     pub exp: usize,
 }
 
 // ============ JWT 签发与校验 ============
 
-pub fn create_token(
-    cfg: &Config,
+pub async fn create_token(
+    state: &AppState,
     osu_id: &str,
     username: &str,
     avatar_url: Option<&str>,
 ) -> Result<String, AppError> {
-    let exp = (Utc::now() + Duration::days(cfg.jwt_expire_days)).timestamp() as usize;
+    let cfg = &state.config;
+    let exp_dt = Utc::now() + Duration::days(cfg.jwt_expire_days);
+    let exp = exp_dt.timestamp() as usize;
+    let jti = format!(
+        "{:032x}{:032x}",
+        rand::random::<u128>(),
+        rand::random::<u128>()
+    );
     let claims = Claims {
         osu_id: osu_id.to_string(),
         username: username.to_string(),
         avatar_url: avatar_url.unwrap_or("").to_string(),
+        jti: jti.clone(),
+        iss: JWT_ISSUER.to_string(),
+        aud: JWT_AUDIENCE.to_string(),
         exp,
     };
+    // 会话落库：退出登录可即时吊销
+    let pool = state.pool.clone();
+    let jti_db = jti.clone();
+    let osu_id_db = osu_id.to_string();
+    let expires_at = exp_dt.naive_utc();
+    run_db(&pool, move |conn| {
+        diesel::insert_into(user_sessions::table)
+            .values((
+                user_sessions::jti.eq(&jti_db),
+                user_sessions::osu_id.eq(&osu_id_db),
+                user_sessions::expires_at.eq(expires_at),
+            ))
+            .execute(conn)
+            .map_err(AppError::from)
+    })
+    .await?;
     let key = EncodingKey::from_secret(cfg.jwt_secret.as_bytes())
         .map_err(|e| AppError::internal(format!("签发会话失败: {e}")))?;
-    encode(&Header::default(), &claims, &key)
+    let mut header = Header::default();
+    header.typ = Some("JWT".to_string());
+    encode(&header, &claims, &key)
         .map_err(|e| AppError::internal(format!("签发会话失败: {e}")))
+}
+
+/// 显式指定 HS256 + iss/aud，避免依赖库默认值在未来版本变化
+pub fn validation() -> Validation {
+    let mut v = Validation::new(jsonwebtoken::Algorithm::HS256);
+    v.set_issuer(&[JWT_ISSUER]);
+    v.set_audience(&[JWT_AUDIENCE]);
+    v
 }
 
 pub fn verify_token(cfg: &Config, token: &str) -> Result<Claims, AppError> {
     let key = DecodingKey::from_secret(cfg.jwt_secret.as_bytes())
         .map_err(|_| AppError::unauthorized("会话无效或已过期"))?;
-    decode::<Claims>(token, &key, &Validation::default())
+    decode::<Claims>(token, &key, &validation())
         .map(|d| d.claims)
         .map_err(|_| AppError::unauthorized("会话无效或已过期"))
+}
+
+/// 会话是否仍然有效（未被吊销且未过期）
+pub async fn session_active(pool: &DbPool, jti: &str) -> Result<bool, AppError> {
+    let jti = jti.to_string();
+    let row = run_db(pool, move |conn| {
+        user_sessions::table
+            .filter(user_sessions::jti.eq(&jti))
+            .select((user_sessions::revoked, user_sessions::expires_at))
+            .first::<(bool, chrono::NaiveDateTime)>(conn)
+            .optional()
+            .map_err(AppError::from)
+    })
+    .await?;
+    Ok(match row {
+        Some((revoked, expires_at)) => !revoked && expires_at > Utc::now().naive_utc(),
+        None => false,
+    })
+}
+
+/// 吊销单个会话（退出登录）
+pub async fn revoke_session(pool: &DbPool, jti: &str) -> Result<(), AppError> {
+    let jti = jti.to_string();
+    run_db(pool, move |conn| {
+        diesel::update(user_sessions::table.filter(user_sessions::jti.eq(&jti)))
+            .set(user_sessions::revoked.eq(true))
+            .execute(conn)
+            .map_err(AppError::from)
+            .map(|_| ())
+    })
+    .await
+}
+
+/// 吊销该用户全部会话（管理员踢下线 / 密码泄露应急）
+pub async fn revoke_user_sessions(pool: &DbPool, osu_id: &str) -> Result<(), AppError> {
+    let osu_id = osu_id.to_string();
+    run_db(pool, move |conn| {
+        diesel::update(user_sessions::table.filter(user_sessions::osu_id.eq(&osu_id)))
+            .set(user_sessions::revoked.eq(true))
+            .execute(conn)
+            .map_err(AppError::from)
+            .map(|_| ())
+    })
+    .await
 }
 
 // ============ Cookie 构造 ============
@@ -63,8 +159,10 @@ pub fn verify_token(cfg: &Config, token: &str) -> Result<Claims, AppError> {
 /// 登录成功后下发的会话 cookie（HttpOnly）
 pub fn session_cookie(cfg: &Config, token: &str) -> String {
     let max_age = cfg.jwt_expire_days * 24 * 3600;
-    let mut cookie =
-        format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}");
+    let mut cookie = format!(
+        "{}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}",
+        cookie_name(cfg)
+    );
     if cfg.cookie_secure {
         cookie.push_str("; Secure");
     }
@@ -76,7 +174,10 @@ pub fn session_cookie(cfg: &Config, token: &str) -> String {
 
 /// 注销用的清空 cookie
 pub fn clear_session_cookie(cfg: &Config) -> String {
-    let mut cookie = format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    let mut cookie = format!(
+        "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+        cookie_name(cfg)
+    );
     if cfg.cookie_secure {
         cookie.push_str("; Secure");
     }
@@ -116,9 +217,12 @@ impl FromRequestParts<AppState> for SessionUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = read_cookie(&parts.headers, SESSION_COOKIE)
+        let token = read_cookie(&parts.headers, cookie_name(&state.config))
             .ok_or_else(|| AppError::unauthorized("未登录"))?;
         let claims = verify_token(&state.config, &token)?;
+        if !session_active(&state.pool, &claims.jti).await? {
+            return Err(AppError::unauthorized("会话已失效，请重新登录"));
+        }
         Ok(SessionUser {
             osu_id: claims.osu_id,
             username: claims.username,
@@ -158,9 +262,12 @@ impl FromRequestParts<AppState> for AdminUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = read_cookie(&parts.headers, SESSION_COOKIE)
+        let token = read_cookie(&parts.headers, cookie_name(&state.config))
             .ok_or_else(|| AppError::unauthorized("未登录"))?;
         let claims = verify_token(&state.config, &token)?;
+        if !session_active(&state.pool, &claims.jti).await? {
+            return Err(AppError::unauthorized("会话已失效，请重新登录"));
+        }
         let osu_id = claims.osu_id.clone();
         let pool = state.pool.clone();
         let user = run_db(&pool, move |conn| {
@@ -233,7 +340,7 @@ pub fn authorize_url_scoped(cfg: &Config, state: Option<&str>, scopes: &str) -> 
 
 /// 从请求头解析当前会话用户（不强制登录，失败返回 None）
 pub fn session_user_from_headers(cfg: &Config, headers: &axum::http::HeaderMap) -> Option<Claims> {
-    let token = read_cookie(headers, SESSION_COOKIE)?;
+    let token = read_cookie(headers, cookie_name(cfg))?;
     verify_token(cfg, &token).ok()
 }
 
@@ -257,7 +364,8 @@ pub async fn exchange_code(
         .map_err(|e| AppError::bad_gateway(format!("请求 osu! 授权服务器失败: {e}")))?;
     let (status, body) = response_json(resp, "osu! 授权").await?;
     if !status.is_success() {
-        return Err(AppError::bad_request(format!("osu! 授权失败: {body}")));
+        tracing::warn!("osu! 授权失败: {}", crate::security::redact_secrets(&body.to_string()));
+        return Err(AppError::bad_gateway("osu! 授权失败，请稍后重试"));
     }
     serde_json::from_value(body)
         .map_err(|e| AppError::internal(format!("osu! 授权响应格式错误: {e}")))
@@ -273,9 +381,11 @@ pub async fn fetch_osu_me(http: &reqwest::Client, access_token: &str) -> Result<
         .map_err(|e| AppError::bad_gateway(format!("请求 osu! 用户信息失败: {e}")))?;
     let (status, body) = response_json(resp, "osu! 用户信息").await?;
     if !status.is_success() {
-        return Err(AppError::bad_request(format!(
-            "获取 osu! 用户信息失败: {body}"
-        )));
+        tracing::warn!(
+            "获取 osu! 用户信息失败: {}",
+            crate::security::redact_secrets(&body.to_string())
+        );
+        return Err(AppError::bad_gateway("获取 osu! 用户信息失败"));
     }
     Ok(body)
 }

@@ -540,6 +540,26 @@ pub fn storage_path(cfg: &Config, relative: &str) -> Result<PathBuf, AppError> {
     Ok(base.join(rel))
 }
 
+/// 路径组件清洗：替换分隔符/控制字符/点（含 `..`）并限长，防止目录穿越或超长文件名
+fn osz_path_part(raw: &str) -> String {
+    let part: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | '.') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(40)
+        .collect();
+    if part.is_empty() {
+        "_".to_string()
+    } else {
+        part
+    }
+}
+
 /// 生成自定义图池 .osz 存储路径：/custom/{season}_{category}_{mods}{pos}_{bid}.osz
 pub fn custom_osz_path(
     season: &str,
@@ -548,6 +568,9 @@ pub fn custom_osz_path(
     mod_position: i64,
     beatmap_id: Option<i64>,
 ) -> String {
+    let season = osz_path_part(season);
+    let category = osz_path_part(category);
+    let selected_mods = osz_path_part(selected_mods);
     match beatmap_id {
         Some(bid) => format!("/custom/{season}_{category}_{selected_mods}{mod_position}_{bid}.osz"),
         None => format!("/custom/{season}_{category}_{selected_mods}{mod_position}.osz"),

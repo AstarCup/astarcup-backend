@@ -24,6 +24,9 @@ use crate::models::{MatchRoom, MatchSchedule, MatchScore};
 use crate::schema::{match_rooms, match_schedules, match_scores};
 use crate::state::AppState;
 
+/// 单次批量写入上限（防止超长请求体撑爆事务/内存）
+const MAX_BATCH: usize = 100;
+
 /// 距开赛不足 2 小时的 open 房间自动关闭；返回本次关闭的房间数。
 /// 幂等，列表读取与后台定时任务都会调用。
 pub(crate) async fn close_due_rooms(state: &AppState) -> Result<usize, AppError> {
@@ -431,6 +434,11 @@ async fn save_room_scores(
     Json(body): Json<SaveScoresBody>,
 ) -> ApiResult<Json<Value>> {
     let _ = admin;
+    if body.scores.len() > MAX_BATCH {
+        return Err(AppError::bad_request(format!(
+            "单次最多保存 {MAX_BATCH} 条分数"
+        )));
+    }
     let count = body.scores.len();
     let scores = body.scores;
     run_db(&state.pool, move |conn| {

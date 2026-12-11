@@ -1,8 +1,8 @@
 // 工作人员路由（合并原 staff-room-assignments 与 staff/stats）
 //
 //   GET    /api/staff/assignments?roomId=   分配列表（管理员）
-//   POST   /api/staff/assignments           申请加入房间（staff_osuId 本身须为管理员）
-//   DELETE /api/staff/assignments/{id}      撤销分配
+//   POST   /api/staff/assignments           申请加入房间（调用者须为已登录管理员，身份取自 JWT）
+//   DELETE /api/staff/assignments/{id}      撤销分配（管理员或分配本人）
 //   GET    /api/staff/stats                 管理面板统计
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
@@ -311,18 +311,25 @@ struct CreateAssignmentBody {
 
 async fn create_assignment(
     State(state): State<AppState>,
+    _admin: crate::auth::AdminUser,
     Json(body): Json<CreateAssignmentBody>,
 ) -> ApiResult<Json<Value>> {
     let role = StaffRole::parse(&body.staff_role)
         .ok_or_else(|| AppError::bad_request("无效的工作人员角色"))?;
     let room_id = crate::util::parse_id(body.room_id, "房间ID")?;
 
-    // 校验申请者（staff_osuId）本身是管理员
-    crate::permissions::require_admin_osu_msg(&state, &body.staff_osu_id, "没有权限申请staff角色")
-        .await?;
+    // 身份与授权完全来自 AdminUser（JWT 校验 + 查库确认 userGroup=admin），
+    // 不再用请求体里的 staffOsuId 做权限判断。body.staffOsuId 仅作为“被分配的 staff”数据保存，
+    // 因此管理员仍可为他人分配；空值时回退为当前管理员本人。
+    let staff_osu_id = if body.staff_osu_id.trim().is_empty() {
+        _admin.osu_id.clone()
+    } else {
+        body.staff_osu_id.trim().to_string()
+    };
+    let staff_username = body.staff_username.clone();
 
     // 防止重复申请同房间同角色
-    let staff_id_c = body.staff_osu_id.clone();
+    let staff_id_c = staff_osu_id.clone();
     let assignment = run_db(&state.pool, move |conn| {
         let exists = staff_room_assignments::table
             .filter(staff_room_assignments::room_id.eq(room_id))
@@ -338,8 +345,8 @@ async fn create_assignment(
         diesel::insert_into(staff_room_assignments::table)
             .values((
                 staff_room_assignments::room_id.eq(room_id),
-                staff_room_assignments::staff_osu_id.eq(&body.staff_osu_id),
-                staff_room_assignments::staff_username.eq(&body.staff_username),
+                staff_room_assignments::staff_osu_id.eq(&staff_id_c),
+                staff_room_assignments::staff_username.eq(&staff_username),
                 staff_room_assignments::role.eq(role),
                 staff_room_assignments::created_at.eq(now),
                 staff_room_assignments::updated_at.eq(now),
@@ -355,9 +362,35 @@ async fn create_assignment(
 
 async fn delete_assignment(
     State(state): State<AppState>,
+    // 用 SessionUser 而非 AdminUser：非管理员的本人分配也需要能撤销，
+    // 但前提依然是 JWT 证明的登录身份，绝不信任 query/body 中的 osuId。
+    user: crate::auth::SessionUser,
     Path(id): Path<i32>,
 ) -> ApiResult<Json<Value>> {
+    let caller_osu_id = user.osu_id.clone();
     let n = run_db(&state.pool, move |conn| {
+        let assignment = staff_room_assignments::table
+            .find(id)
+            .first::<StaffRoomAssignment>(conn)
+            .optional()
+            .map_err(AppError::from)?;
+        let Some(assignment) = assignment else {
+            return Err(AppError::not_found("撤销失败，分配记录不存在"));
+        };
+
+        // 管理员可撤销任意分配；普通用户仅可撤销属于自己的分配。
+        let is_admin = users::table
+            .filter(users::osu_id.eq(&caller_osu_id))
+            .select(users::user_group)
+            .first::<crate::enums::UserGroup>(conn)
+            .optional()
+            .map_err(AppError::from)?
+            .map(|g| g == crate::enums::UserGroup::Admin)
+            .unwrap_or(false);
+        if !is_admin && assignment.staff_osu_id != caller_osu_id {
+            return Err(AppError::forbidden("只能撤销自己的分配"));
+        }
+
         diesel::delete(staff_room_assignments::table.find(id))
             .execute(conn)
             .map_err(AppError::from)

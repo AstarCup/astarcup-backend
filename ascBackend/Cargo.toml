@@ -27,6 +27,9 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 regex = "1"
 rand = "0.8"
 sha2 = "0.10"
+# 令牌静态加密（AES-256-GCM）与敏感文本处理
+aes-gcm = "0.10"
+hex = "0.4"
 
 # 裁判控制台：SignalR JSON 协议客户端（osu-server-spectator referee hub）
 # TLS 用 native-tls（Windows 走 SChannel，Linux 走 OpenSSL，reqwest 默认也是它）：

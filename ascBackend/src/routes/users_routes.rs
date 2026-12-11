@@ -2,12 +2,12 @@
 // register、approved-players、obs-overlay/players、get-user-info、player-next-match、admin/* 等）
 //
 //   GET    /api/users                     报名列表（registrationStatus ∈ registered/approved）
-//   POST   /api/users                     报名（赛季逗号追加去重）
-//   GET    /api/users/{osu_id}            用户详情 + 报名状态
-//   GET    /api/players?status=           玩家列表（status=approved 需管理员；默认全部，公开）
+//   POST   /api/users                     报名（需登录；身份取自 JWT，赛季逗号追加去重）
+//   GET    /api/users/{osu_id}            用户详情 + 报名状态（公开字段）
+//   GET    /api/players?status=           玩家列表（status=approved 需管理员；默认全部，公开字段）
 //   GET    /api/me/permissions            当前用户权限 {isplayer, isadmin}
 //   GET    /api/me/next-match             当前玩家下一场可用对战
-//   POST   /api/osu/users/{user_id}       osu! API 用户信息代理
+//   POST   /api/osu/users/{user_id}       osu! API 用户信息代理（需登录）
 //   GET    /api/admin/users               全部用户（管理员）
 //   POST   /api/admin/users/{osu_id}/approve   审核通过（管理员）
 //   PATCH  /api/admin/users/{osu_id}      修改用户组（管理员）
@@ -71,8 +71,9 @@ async fn list_registrations(
             .map_err(AppError::from)
     })
     .await?;
+    // 公开列表：只返回公开字段，绝不回显 qq / g0v0 绑定等隐私数据
     Ok(ok(json!(
-        list.iter().map(|u| u.to_json()).collect::<Vec<_>>()
+        list.iter().map(|u| u.to_public_json()).collect::<Vec<_>>()
     )))
 }
 
@@ -80,8 +81,8 @@ async fn list_registrations(
 
 #[derive(serde::Deserialize)]
 struct RegisterBody {
-    #[serde(rename = "osuId")]
-    osu_id: String,
+    // 注意：不接收 osuId 作为身份；身份一律来自 JWT 会话（SessionUser）。
+    // 前端即使仍发送 osuId，serde 也会忽略该未知字段。
     username: String,
     country: String,
     #[serde(rename = "avatar_url", default)]
@@ -118,12 +119,13 @@ struct RegisterBody {
 
 async fn register(
     State(state): State<AppState>,
+    // 报名必须登录；osuId 以 JWT 会话为准，请求体无法冒充他人或 Anonymous 用户。
+    session: crate::auth::SessionUser,
     Json(body): Json<RegisterBody>,
 ) -> ApiResult<Json<Value>> {
-    if body.osu_id.is_empty() || body.username.is_empty() || body.country.is_empty() {
-        return Err(AppError::bad_request(
-            "缺少必要字段 (osuId, username, country)",
-        ));
+    let osu_id = session.osu_id.clone();
+    if body.username.is_empty() || body.country.is_empty() {
+        return Err(AppError::bad_request("缺少必要字段 (username, country)"));
     }
     if body
         .qq
@@ -138,7 +140,7 @@ async fn register(
     let settings = crate::settings::load_settings_map(&state).await?;
     let require_gv0 = crate::settings::setting_bool(settings.get("use_gv0"));
     if require_gv0 {
-        let osu_id_check = body.osu_id.clone();
+        let osu_id_check = osu_id.clone();
         let bound: Option<String> = run_db(&state.pool, move |conn| {
             users::table
                 .filter(users::osu_id.eq(&osu_id_check))
@@ -156,8 +158,7 @@ async fn register(
 
     let season = crate::settings::current_season(&state).await?;
 
-    // 赛季逗号追加去重 + 报名
-    let osu_id = body.osu_id.clone();
+    // 赛季逗号追加去重 + 报名；osu_id 使用已验证的会话身份
     let season_c = season.clone();
     let user = run_db(&state.pool, move |conn| {
         let now = Utc::now().naive_utc();
@@ -171,10 +172,17 @@ async fn register(
             if !seasons.contains(&season_c) {
                 seasons.push(season_c.clone());
             }
+            // user_group / season / registration_status 均为服务端控制：
+            // 已 Approved 的用户再次报名不得被降级，其他状态置为 Registered。
+            let new_status = if u.registration_status == RegistrationStatus::Approved {
+                RegistrationStatus::Approved
+            } else {
+                RegistrationStatus::Registered
+            };
             diesel::update(users::table.find(u.id))
                 .set((
                     users::season.eq(Some(seasons)),
-                    users::registration_status.eq(RegistrationStatus::Registered),
+                    users::registration_status.eq(new_status),
                     users::accuracy.eq(body.accuracy),
                     users::stamina.eq(body.stamina),
                     users::first_sight.eq(body.first_sight),
@@ -193,7 +201,7 @@ async fn register(
         } else {
             diesel::insert_into(users::table)
                 .values((
-                    users::osu_id.eq(&body.osu_id),
+                    users::osu_id.eq(&osu_id),
                     users::username.eq(&body.username),
                     users::country.eq(&body.country),
                     users::registered_at.eq(now),
@@ -241,7 +249,7 @@ async fn user_detail(
     })
     .await?;
     match user {
-        Some(u) => Ok(ok(u.to_json())),
+        Some(u) => Ok(ok(u.to_public_json())),
         None => Err(AppError::not_found("用户不存在")),
     }
 }
@@ -270,21 +278,8 @@ async fn list_players(
         query.load::<User>(conn).map_err(AppError::from)
     })
     .await?;
-    let players: Vec<Value> = list
-        .iter()
-        .map(|u| {
-            json!({
-                "osuId": u.osu_id,
-                "username": u.username,
-                "avatarUrl": u.avatar_url,
-                "pp": u.pp,
-                "globalRank": u.global_rank,
-                "countryRank": u.country_rank,
-                "country": u.country,
-                "registrationStatus": u.registration_status.as_str(),
-            })
-        })
-        .collect();
+    // 统一使用公开序列化，避免任何 helper 意外带上 qq / guServer* 字段
+    let players: Vec<Value> = list.iter().map(|u| u.to_public_json()).collect();
     Ok(ok(json!(players)))
 }
 
@@ -387,6 +382,8 @@ async fn me_next_match(
 
 async fn osu_user_proxy(
     State(state): State<AppState>,
+    // 该代理会隐式创建/刷新用户，必须要求登录（原实现可被匿名调用刷库）
+    _session: crate::auth::SessionUser,
     Path(user_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     if user_id.parse::<i64>().is_err() {
@@ -532,8 +529,9 @@ async fn admin_delete_user(
     _admin: crate::auth::AdminUser,
     Path(osu_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    let osu_id_c = osu_id.clone();
     let n = run_db(&state.pool, move |conn| {
-        diesel::delete(users::table.filter(users::osu_id.eq(&osu_id)))
+        diesel::delete(users::table.filter(users::osu_id.eq(&osu_id_c)))
             .execute(conn)
             .map_err(AppError::from)
     })
@@ -541,5 +539,7 @@ async fn admin_delete_user(
     if n == 0 {
         return Err(AppError::not_found("删除失败，可能用户不存在"));
     }
+    // 用户被删除后其尚未过期的 JWT 也必须立即失效
+    crate::auth::revoke_user_sessions(&state.pool, &osu_id).await?;
     Ok(crate::error::ok_msg("用户注册删除成功", Value::Null))
 }

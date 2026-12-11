@@ -19,6 +19,7 @@ use crate::db::run_db;
 use crate::error::{ApiResult, AppError, ok, ok_msg};
 use crate::http_util::response_json;
 use crate::schema::users;
+use crate::security::redact_secrets;
 use crate::state::AppState;
 
 const STATE_COOKIE: &str = "g0v0_state";
@@ -42,13 +43,23 @@ fn g0v0_ready(cfg: &crate::config::Config) -> Result<(), AppError> {
     Ok(())
 }
 
-/// 极简随机 state（防 CSRF）：时间戳 + 用户维度散列
-fn gen_state(osu_id: &str) -> String {
-    let ts = Utc::now().timestamp_nanos_opt().unwrap_or(0);
-    let h = osu_id.bytes().fold(0x811c9dc5u32, |acc, b| {
-        (acc ^ b as u32).wrapping_mul(0x01000193)
-    });
-    format!("{ts:x}-{h:x}")
+/// 128 位随机 state（防 CSRF）：不可由时间戳/用户 ID 推导
+fn gen_state() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
+/// 与 auth_routes.rs 一致的 cookie 构造（按配置追加 Secure / Domain）
+fn state_cookie(cfg: &crate::config::Config, value: &str, max_age: i64) -> String {
+    let mut s = format!(
+        "{STATE_COOKIE}={value}; Path=/api/bind; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+    );
+    if cfg.cookie_secure {
+        s.push_str("; Secure");
+    }
+    if !cfg.cookie_domain.is_empty() {
+        s.push_str(&format!("; Domain={}", cfg.cookie_domain));
+    }
+    s
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -75,10 +86,10 @@ fn truncate(s: &str, max: usize) -> String {
 
 // ============ GET /api/bind/url ============
 
-async fn bind_url(State(state): State<AppState>, user: SessionUser) -> ApiResult<Response> {
+async fn bind_url(State(state): State<AppState>, _user: SessionUser) -> ApiResult<Response> {
     g0v0_ready(&state.config)?;
     let cfg = &state.config;
-    let state_str = gen_state(&user.osu_id);
+    let state_str = gen_state();
     let auth_url = format!(
         "{}/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope=identify&state={}",
         cfg.g0v0_oauth_base.trim_end_matches('/'),
@@ -88,9 +99,7 @@ async fn bind_url(State(state): State<AppState>, user: SessionUser) -> ApiResult
     );
 
     let mut resp = ok(json!({ "authUrl": auth_url })).into_response();
-    if let Ok(v) = header::HeaderValue::from_str(&format!(
-        "{STATE_COOKIE}={state_str}; Path=/api/bind; HttpOnly; SameSite=Lax; Max-Age=600"
-    )) {
+    if let Ok(v) = header::HeaderValue::from_str(&state_cookie(cfg, &state_str, 600)) {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
     Ok(resp)
@@ -113,8 +122,14 @@ async fn bind_callback(
     if !state.config.g0v0_enabled {
         return fail("disabled");
     }
-    let state_cookie = cookie_value(&headers, STATE_COOKIE);
-    if state_cookie.as_deref() != params.get("state").map(|s| s.as_str()) {
+    let state_value = cookie_value(&headers, STATE_COOKIE);
+    // 双方都缺失时也必须拒绝：仅比较 None == None 会让回调绕过 CSRF 校验
+    let state_ok = state_value.as_deref().filter(|s| !s.is_empty())
+        == params
+            .get("state")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+    if !state_ok {
         return fail("state_mismatch");
     }
     let Some(code) = params.get("code") else {
@@ -146,13 +161,18 @@ async fn bind_callback(
         Err(_) => return fail("token_parse"),
     };
     if !status.is_success() {
-        tracing::warn!("g0v0 token 换取失败: {body}");
+        // 原文只脱敏后写服务端日志；客户端只收到固定原因码
+        tracing::warn!(
+            "g0v0 token 换取失败 ({}): {}",
+            status,
+            truncate(&redact_secrets(&body.to_string()), 600)
+        );
         return fail("token_failed");
     }
     let Some(access_token) = body["access_token"].as_str().map(|s| s.to_string()) else {
         return fail("token_missing");
     };
-    let refresh_token = body["refresh_token"].as_str().map(|s| s.to_string());
+    // refresh_token 不再读取/入库：本地无任何刷新流程，留存只是高价值凭据泄漏面
 
     // 拉取 g0v0 用户信息（/api/v2/me/ —— 注意必须带尾斜杠，否则服务器会 307 到外部 IP 并丢失鉴权头）
     let me_resp = state
@@ -176,14 +196,17 @@ async fn bind_callback(
         tracing::warn!(
             "g0v0 /me HTTP {} 原文: {}",
             me_status,
-            truncate(&me_text, 600)
+            truncate(&redact_secrets(&me_text), 600)
         );
         return fail("me_failed");
     }
     let me: Value = match serde_json::from_str(me_text.trim_start_matches('\u{feff}')) {
         Ok(v) => v,
         Err(e) => {
-            tracing::error!("g0v0 /me 解析失败: {e} 原文: {}", truncate(&me_text, 600));
+            tracing::error!(
+                "g0v0 /me 解析失败: {e} 原文: {}",
+                truncate(&redact_secrets(&me_text), 600)
+            );
             return fail("me_parse");
         }
     };
@@ -194,7 +217,10 @@ async fn bind_callback(
         .unwrap_or_default();
     let gu_username = me["username"].as_str().unwrap_or("").to_string();
     if gu_id.is_empty() {
-        tracing::error!("g0v0 /me 缺少 id: {}", truncate(&me_text, 600));
+        tracing::error!(
+            "g0v0 /me 缺少 id: {}",
+            truncate(&redact_secrets(&me_text), 600)
+        );
         return fail("me_id_missing");
     }
 
@@ -207,7 +233,6 @@ async fn bind_callback(
                 users::gu_server_user_id.eq(Some(&gu_id)),
                 users::gu_server_username.eq(Some(&gu_username)),
                 users::gu_server_bind_at.eq(Some(now)),
-                users::gu_refresh_token.eq(refresh_token),
                 users::updated_at.eq(now),
             ))
             .execute(conn)
@@ -222,9 +247,7 @@ async fn bind_callback(
 
     // 清除 state cookie 并跳转前端
     let mut resp = Redirect::temporary(&format!("{frontend}/player-info?bound=1")).into_response();
-    if let Ok(v) = header::HeaderValue::from_str(&format!(
-        "{STATE_COOKIE}=; Path=/api/bind; HttpOnly; SameSite=Lax; Max-Age=0"
-    )) {
+    if let Ok(v) = header::HeaderValue::from_str(&state_cookie(&state.config, "", 0)) {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
     resp

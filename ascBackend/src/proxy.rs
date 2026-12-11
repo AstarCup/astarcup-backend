@@ -20,6 +20,22 @@ pub struct ProxyConfig {
 
 static DETECTED: OnceLock<Option<ProxyConfig>> = OnceLock::new();
 
+/// 日志用代理地址：去掉 `scheme://user:pass@` 中的 userinfo，绝不打印凭据
+fn log_safe_proxy_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if let Some(at) = authority.rfind('@') {
+        return format!("{}://{}", &url[..scheme_end], &rest[at + 1..]);
+    }
+    url.to_string()
+}
+
 /// 探测出站代理（进程内只探测一次）
 pub fn detect() -> Option<&'static ProxyConfig> {
     DETECTED.get_or_init(detect_uncached).as_ref()
@@ -42,7 +58,7 @@ pub fn apply(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
             builder.proxy(proxy)
         }
         Err(e) => {
-            tracing::warn!("代理地址无效（{}）：{e}", p.url);
+            tracing::warn!("代理地址无效（{}）：{e}", log_safe_proxy_url(&p.url));
             builder
         }
     }
@@ -51,7 +67,7 @@ pub fn apply(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
 fn detect_uncached() -> Option<ProxyConfig> {
     if let Some(url) = env_proxy() {
         let url = normalize(&url)?;
-        tracing::info!("使用环境变量代理: {url}");
+        tracing::info!("使用环境变量代理: {}", log_safe_proxy_url(&url));
         return Some(ProxyConfig {
             url,
             no_proxy: env_no_proxy(),
@@ -148,7 +164,10 @@ fn windows_proxy() -> Option<ProxyConfig> {
     }
 
     let url = normalize(&pick_proxy_server(&server)?)?;
-    tracing::info!("检测到 Windows 系统代理，出站请求将经 {url} 转发");
+    tracing::info!(
+        "检测到 Windows 系统代理，出站请求将经 {} 转发",
+        log_safe_proxy_url(&url)
+    );
     Some(ProxyConfig {
         url,
         no_proxy: if overrides.trim().is_empty() {

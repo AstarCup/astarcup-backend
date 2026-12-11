@@ -390,6 +390,34 @@ table! {
     }
 }
 
+table! {
+    // 服务端会话：JWT 的 jti 对应一行，退出登录即标记 revoked
+    user_sessions (jti) {
+        jti -> Varchar,
+        osu_id -> Varchar,
+        expires_at -> Timestamp,
+        revoked -> Bool,
+        created_at -> Timestamp,
+    }
+}
+
+table! {
+    // 回放文件：磁盘存哈希名，逻辑文件名等信息在库中
+    replay_files (id) {
+        id -> Int4,
+        storage_key -> Varchar,
+        logical_name -> Varchar,
+        osu_id -> Varchar,
+        username -> Varchar,
+        season -> Varchar,
+        category -> Varchar,
+        mod_position -> Varchar,
+        beatmap_id -> Varchar,
+        size -> Int8,
+        created_at -> Timestamp,
+    }
+}
+
 joinable!(match_schedules -> match_rooms (room_id));
 joinable!(match_scores -> match_schedules (schedule_id));
 joinable!(player_matchups -> match_rooms (room_id));
@@ -415,4 +443,6 @@ allow_tables_to_appear_in_same_query!(
     referee_tokens,
     player_stickers,
     canvas_stickers,
+    user_sessions,
+    replay_files,
 );

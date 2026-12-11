@@ -48,6 +48,10 @@ fn valid_token(token: &str) -> bool {
 }
 
 fn clamp_rotation(r: f64) -> f64 {
+    // NaN / ±Inf 归一化无意义，直接归零（避免落库非法浮点）
+    if !r.is_finite() {
+        return 0.0;
+    }
     // 归一化到 -180..180，避免存出奇怪的角度
     let mut v = r % 360.0;
     if v > 180.0 {
@@ -96,6 +100,11 @@ fn default_scale() -> f64 {
     1.0
 }
 
+/// 缩放必须是有限数且落在合理区间（拒绝 NaN/Inf 与离谱数值）
+fn valid_scale(scale: f64) -> bool {
+    scale.is_finite() && (0.1..=10.0).contains(&scale)
+}
+
 async fn create(
     State(state): State<AppState>,
     user: SessionUser,
@@ -110,6 +119,9 @@ async fn create(
         || body.y.abs() > 10000.0
     {
         return Err(AppError::bad_request("坐标不合法"));
+    }
+    if !valid_scale(body.scale) {
+        return Err(AppError::bad_request("缩放比例不合法"));
     }
     let page = body.page.unwrap_or_else(|| "home".to_string());
     if page.len() > 32 {
@@ -189,6 +201,9 @@ async fn update(
         || body.y.abs() > 10000.0
     {
         return Err(AppError::bad_request("坐标不合法"));
+    }
+    if !valid_scale(body.scale) {
+        return Err(AppError::bad_request("缩放比例不合法"));
     }
     let x = body.x.clamp(-10000.0, 10000.0);
     let y = body.y.clamp(-10000.0, 10000.0);

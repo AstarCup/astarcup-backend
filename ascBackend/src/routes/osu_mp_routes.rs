@@ -12,6 +12,19 @@ use serde_json::{Value, json};
 use crate::error::{ApiResult, AppError, ok};
 use crate::state::AppState;
 
+/// 单次批量查询上限
+const MAX_BATCH: usize = 100;
+
+/// ID 会被拼进 osu! API 路径，必须先确认是纯数字，防止路径穿越
+fn numeric_id(raw: &str, label: &str) -> Result<i64, AppError> {
+    let s = raw.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AppError::bad_request(format!("无效的{label}")));
+    }
+    s.parse::<i64>()
+        .map_err(|_| AppError::bad_request(format!("无效的{label}")))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/osu/rooms", get(rooms_info).post(rooms_scores))
@@ -146,6 +159,14 @@ async fn rooms_info(
     if ids.is_empty() {
         return Err(AppError::bad_request("没有有效的房间ID"));
     }
+    if ids.len() > MAX_BATCH {
+        return Err(AppError::bad_request(format!(
+            "单次最多查询 {MAX_BATCH} 个房间"
+        )));
+    }
+    for id in &ids {
+        numeric_id(id, "房间ID")?;
+    }
     let mut rooms = Vec::new();
     for id in &ids {
         match state.osu.get_json(&format!("/rooms/{id}"), &[]).await {
@@ -186,6 +207,11 @@ async fn rooms_scores(
 ) -> ApiResult<Json<Value>> {
     if body.room_ids.is_empty() {
         return Err(AppError::bad_request("房间ID数组不能为空"));
+    }
+    if body.room_ids.len() > MAX_BATCH {
+        return Err(AppError::bad_request(format!(
+            "单次最多查询 {MAX_BATCH} 个房间"
+        )));
     }
 
     // 第一步：优先从数据库获取
@@ -346,6 +372,9 @@ async fn playlist_scores(
     State(state): State<AppState>,
     Path((room_id, playlist_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
+    // Path 直接拼进 osu! API 路径，先校验为纯数字
+    numeric_id(&room_id, "房间ID")?;
+    numeric_id(&playlist_id, "歌单ID")?;
     // 房间名与 beatmap 信息
     let mut room_name = String::new();
     if let Ok(room) = state.osu.get_json(&format!("/rooms/{room_id}"), &[]).await {

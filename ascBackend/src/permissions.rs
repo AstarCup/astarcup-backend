@@ -57,8 +57,3 @@ pub async fn require_admin_osu_msg(state: &AppState, osu_id: &str, message: &str
 pub async fn require_admin_osu(state: &AppState, osu_id: &str) -> ApiResult<()> {
     require_admin_osu_msg(state, osu_id, "需要管理员权限").await
 }
-
-/// 选图系统访问校验（沿用原文案）
-pub async fn require_map_access(state: &AppState, osu_id: &str) -> ApiResult<()> {
-    require_admin_osu_msg(state, osu_id, "您没有权限访问选图系统").await
-}

@@ -43,6 +43,12 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../sql/scheduled_tasks.sql"),
     ),
     ("staff_members", include_str!("../sql/staff_members.sql")),
+    ("user_sessions", include_str!("../sql/user_sessions.sql")),
+    ("replay_files", include_str!("../sql/replay_files.sql")),
+    (
+        "clear_unused_g0v0_tokens",
+        include_str!("../sql/clear_unused_g0v0_tokens.sql"),
+    ),
 ];
 
 pub fn init_pool() -> DbPool {
@@ -65,6 +71,7 @@ pub fn init_pool() -> DbPool {
     pool
 }
 
+#[allow(clippy::redundant_field_names)] // Diesel derive 生成 CountRow { n: n }
 #[derive(QueryableByName)]
 struct CountRow {
     #[diesel(sql_type = diesel::sql_types::BigInt)]

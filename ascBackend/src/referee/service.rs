@@ -14,15 +14,17 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, broadcast, watch};
 
-use super::signalr::{self, SignalRConnection};
+use super::signalr::{self, SignalRConnection, validate_spectator_base};
 use crate::auth::OsuToken;
 use crate::config::Config;
+use crate::crypto::{decrypt, decrypt_opt, encrypt, encrypt_opt};
 use crate::db::{DbPool, run_db};
-use crate::error::AppError;
+use crate::error::{AppError, upstream};
 use crate::http_util::{OSU_API_BASE, OSU_TOKEN_MARGIN_SECS, OSU_TOKEN_URL, response_json};
 use crate::models::RefereeToken;
 use crate::osu_client::OsuClient;
 use crate::schema::referee_tokens;
+use crate::security::redact_secrets;
 
 /// osu! 授权 scope：裁判 hub 需要 multiplayer.write_manage，聊天面板需要 chat.read/write
 pub const REF_OAUTH_SCOPES: &str = "public identify chat.read chat.write multiplayer.write_manage";
@@ -30,6 +32,8 @@ pub const REF_OAUTH_SCOPES: &str = "public identify chat.read chat.write multipl
 const DEFAULT_HUB_BASE: &str = "https://spectator.ppy.sh";
 const HUB_PATH: &str = "/referee";
 const INVOKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// 刷新 token 的上游调用超时：避免挂死时长期占用全局 token_refresh_lock
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 连接状态（SSE "state" 事件 / status 接口共用）
 #[derive(Debug, Clone, Serialize)]
@@ -241,24 +245,41 @@ impl RefereeService {
 
     pub async fn bind_status(&self, osu_id: &str) -> Result<Value, AppError> {
         Ok(match self.load_token(osu_id).await? {
+            // RefereeToken::to_json() 只输出 bound/username/osuId/expiresAt，不含令牌明文，
+            // 因此这里无需解密；解密只在实际使用令牌的读取路径进行。
             Some(t) => t.to_json(),
             None => json!({"bound": false}),
         })
     }
 
-    /// 绑定（授权回调后保存 token）
+    /// 绑定（授权回调后保存 token）。
+    /// 对外入口：先拿全局 token_refresh_lock，确保与 refresh 的 token 轮换串行化，
+    /// 避免回调写入的旧 token 覆盖刚轮换出来的新 token。
     pub async fn save_binding(
         &self,
         osu_id: &str,
         username: &str,
         token: &OsuToken,
     ) -> Result<(), AppError> {
+        let _guard = self.token_refresh_lock.lock().await;
+        self.save_binding_locked(osu_id, username, token).await
+    }
+
+    /// 实际落库逻辑：调用方必须已持有 `token_refresh_lock`（refresh_token 路径）。
+    /// 令牌在写入前统一加密；历史明文读取时由 decrypt 自动兼容。
+    pub async fn save_binding_locked(
+        &self,
+        osu_id: &str,
+        username: &str,
+        token: &OsuToken,
+    ) -> Result<(), AppError> {
+        let key = self.config.token_encryption_key.as_str();
+        let access = encrypt(&token.access_token, key)?;
+        let refresh = encrypt_opt(token.refresh_token.as_deref(), key)?;
         let now = Utc::now().naive_utc();
         let expires_at = now + ChronoDuration::seconds(token.expires_in.unwrap_or(86400));
         let uid = osu_id.to_string();
         let uname = username.to_string();
-        let access = token.access_token.clone();
-        let refresh = token.refresh_token.clone();
         let scope = REF_OAUTH_SCOPES.to_string();
         run_db(&self.pool, move |conn| {
             // 用 upsert 代替「删行再插入」：轮换后的新 token 不会因并发请求被旧行覆盖/清空
@@ -289,8 +310,9 @@ impl RefereeService {
         .await
     }
 
-    /// 解除绑定：删 token 并断开连接
+    /// 解除绑定：删 token 并断开连接（同样与 token 刷新串行，避免刷新把已删绑定写回）
     pub async fn clear_binding(&self, osu_id: &str) -> Result<(), AppError> {
+        let _guard = self.token_refresh_lock.lock().await;
         self.disconnect(osu_id).await;
         let uid = osu_id.to_string();
         run_db(&self.pool, move |conn| {
@@ -311,39 +333,56 @@ impl RefereeService {
             .ok_or_else(|| AppError::unauthorized("尚未绑定 osu! 裁判授权"))?;
         let now = Utc::now().naive_utc();
         if row.expires_at > now + ChronoDuration::seconds(OSU_TOKEN_MARGIN_SECS) {
-            return Ok(row.access_token);
+            // 库里存的是密文（历史明文由 decrypt 原样透传），使用前解密
+            return decrypt(&row.access_token, self.config.token_encryption_key.as_str());
         }
         self.refresh_token(&row).await
     }
 
     async fn refresh_token(&self, row: &RefereeToken) -> Result<String, AppError> {
-        let Some(refresh) = row.refresh_token.as_deref() else {
+        let key = self.config.token_encryption_key.as_str();
+        let refresh_plain = decrypt_opt(row.refresh_token.as_deref(), key)?;
+        let Some(refresh) = refresh_plain.as_deref() else {
             return Err(AppError::unauthorized(
                 "osu! 授权已过期且无 refresh token，请重新绑定",
             ));
         };
-        let resp = self
-            .http
-            .post(OSU_TOKEN_URL)
-            .form(&[
-                ("client_id", self.config.osu_client_id.as_str()),
-                ("client_secret", self.config.osu_client_secret.as_str()),
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh),
-            ])
-            .send()
-            .await
-            .map_err(|e| AppError::bad_gateway(format!("刷新 osu! token 失败: {e}")))?;
+        let resp = tokio::time::timeout(
+            REFRESH_TIMEOUT,
+            self.http
+                .post(OSU_TOKEN_URL)
+                .form(&[
+                    ("client_id", self.config.osu_client_id.as_str()),
+                    ("client_secret", self.config.osu_client_secret.as_str()),
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", refresh),
+                ])
+                .send(),
+        )
+        .await
+        .map_err(|_| AppError::bad_gateway("刷新 osu! token 超时"))?
+        .map_err(|e| {
+            AppError::bad_gateway(format!(
+                "刷新 osu! token 失败: {}",
+                redact_secrets(&e.to_string())
+            ))
+        })?;
         let (status, body) = response_json(resp, "osu! token").await?;
         if !status.is_success() {
-            tracing::warn!("referee token 刷新失败: {body}");
-            return Err(AppError::unauthorized(format!(
-                "osu! 授权已失效，请重新绑定裁判授权（{body}）"
-            )));
+            // 原始错误体只脱敏后写服务端日志，不回显给客户端
+            tracing::warn!(
+                "referee token 刷新失败 ({}): {}",
+                status.as_u16(),
+                redact_secrets(&body.to_string())
+            );
+            return Err(AppError::unauthorized(
+                "osu! 授权已失效，请重新绑定裁判授权",
+            ));
         }
         let token: OsuToken = serde_json::from_value(body)
             .map_err(|e| AppError::internal(format!("osu! token 响应格式错误: {e}")))?;
-        self.save_binding(&row.osu_id, &row.username, &token)
+        // 调用方 ensure_token 已持有 token_refresh_lock，走无锁版本避免自锁死锁
+        self.save_binding_locked(&row.osu_id, &row.username, &token)
             .await?;
         Ok(token.access_token)
     }
@@ -367,10 +406,20 @@ impl RefereeService {
             .json(&json!({"message": message, "is_action": false}))
             .send()
             .await
-            .map_err(|e| AppError::bad_gateway(format!("发送聊天失败: {e}")))?;
+            .map_err(|e| {
+                AppError::bad_gateway(format!(
+                    "发送聊天失败: {}",
+                    redact_secrets(&e.to_string())
+                ))
+            })?;
         let (status, body) = response_json(resp, "发送聊天").await?;
         if !status.is_success() {
-            return Err(AppError::bad_request(format!("发送聊天失败: {body}")));
+            tracing::warn!(
+                "referee 发送聊天失败 ({}): {}",
+                status.as_u16(),
+                redact_secrets(&body.to_string())
+            );
+            return Err(upstream("发送聊天", status));
         }
         Ok(body)
     }
@@ -393,10 +442,20 @@ impl RefereeService {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| AppError::bad_gateway(format!("拉取聊天失败: {e}")))?;
+            .map_err(|e| {
+                AppError::bad_gateway(format!(
+                    "拉取聊天失败: {}",
+                    redact_secrets(&e.to_string())
+                ))
+            })?;
         let (status, body) = response_json(resp, "拉取聊天").await?;
         if !status.is_success() {
-            return Err(AppError::bad_request(format!("拉取聊天失败: {body}")));
+            tracing::warn!(
+                "referee 拉取聊天失败 ({}): {}",
+                status.as_u16(),
+                redact_secrets(&body.to_string())
+            );
+            return Err(upstream("拉取聊天", status));
         }
         Ok(body)
     }
@@ -413,10 +472,20 @@ impl RefereeService {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| AppError::bad_gateway(format!("查询用户失败: {e}")))?;
+            .map_err(|e| {
+                AppError::bad_gateway(format!(
+                    "查询用户失败: {}",
+                    redact_secrets(&e.to_string())
+                ))
+            })?;
         let (status, body) = response_json(resp, "查询用户").await?;
         if !status.is_success() {
-            return Err(AppError::bad_request(format!("查询用户失败: {body}")));
+            tracing::warn!(
+                "referee 查询用户失败 ({}): {}",
+                status.as_u16(),
+                redact_secrets(&body.to_string())
+            );
+            return Err(upstream("查询用户", status));
         }
         Ok(body)
     }
@@ -430,10 +499,20 @@ impl RefereeService {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| AppError::bad_gateway(format!("查询 beatmap 失败: {e}")))?;
+            .map_err(|e| {
+                AppError::bad_gateway(format!(
+                    "查询 beatmap 失败: {}",
+                    redact_secrets(&e.to_string())
+                ))
+            })?;
         let (status, body) = response_json(resp, "查询 beatmap").await?;
         if !status.is_success() {
-            return Err(AppError::bad_request(format!("查询 beatmap 失败: {body}")));
+            tracing::warn!(
+                "referee 查询 beatmap 失败 ({}): {}",
+                status.as_u16(),
+                redact_secrets(&body.to_string())
+            );
+            return Err(upstream("查询 beatmap", status));
         }
         Ok(body)
     }
@@ -481,13 +560,15 @@ async fn pump(svc: Arc<RefereeService>, osu_id: String) {
             }
             Err(e) => {
                 attempts += 1;
-                tracing::warn!("referee hub 连接失败(第 {attempts} 次): {e}");
+                // 连接错误可能来自上游/URL，写入日志与 SSE lastError 前统一脱敏
+                let safe = redact_secrets(&e);
+                tracing::warn!("referee hub 连接失败(第 {attempts} 次): {safe}");
                 if attempts > 10 {
                     session.intent.store(false, Ordering::SeqCst);
-                    session.set_state("disconnected", Some(e));
+                    session.set_state("disconnected", Some(safe));
                     return;
                 }
-                session.set_state("connecting", Some(e));
+                session.set_state("connecting", Some(safe));
             }
         }
         let delay = (1u64 << attempts.min(4)).min(16);
@@ -514,11 +595,13 @@ async fn connect_once(
     tracing::debug!("referee: 获取 access token…");
     let token = svc.ensure_token(osu_id).await.map_err(|e| e.message)?;
     tracing::debug!("referee: access token 就绪（{} 字符）", token.len());
-    // 直连不可达时可用 SPECTATOR_BASE 指向中转/反代（需 https://）
-    let hub_base = std::env::var("SPECTATOR_BASE")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(|v| v.trim().trim_end_matches('/').to_string())
-        .unwrap_or_else(|| DEFAULT_HUB_BASE.to_string());
+    // hub 地址只来自服务端配置（不再直接读环境变量）；空配置走官方默认，
+    // 显式配置必须是 https + 合法主机，禁止把 Bearer 令牌发往任意 host。
+    let configured = svc.config.spectator_base.trim();
+    let hub_base = if configured.is_empty() {
+        DEFAULT_HUB_BASE.to_string()
+    } else {
+        validate_spectator_base(configured)?
+    };
     signalr::connect(&hub_base, HUB_PATH, &token, events.clone()).await
 }

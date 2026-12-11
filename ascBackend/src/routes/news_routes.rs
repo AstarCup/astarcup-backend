@@ -57,27 +57,70 @@ struct NewsInput {
     published: Option<bool>,
 }
 
-fn validate(input: &NewsInput) -> Result<(), AppError> {
+/// 校验通过并已完成 HTML 消毒的字段（入库只用这里的值）
+struct CleanNews {
+    slug: String,
+    title: String,
+    description: String,
+    date: String,
+    content: String,
+}
+
+const MAX_TITLE: usize = 300;
+const MAX_DESCRIPTION: usize = 2_000;
+const MAX_CONTENT: usize = 200_000;
+
+fn validate(input: &NewsInput) -> Result<CleanNews, AppError> {
+    use crate::security::sanitize_html;
+
     let slug = input.slug.trim();
     if !valid_slug(slug) {
         return Err(AppError::bad_request(
             "slug 只能包含小写字母、数字、中划线，且不能以中划线开头或结尾",
         ));
     }
-    if input.title.trim().is_empty() {
+    let title = input.title.trim();
+    if title.is_empty() {
         return Err(AppError::bad_request("标题不能为空"));
     }
-    if input.title.chars().count() > 200 {
-        return Err(AppError::bad_request("标题过长（最多 200 字）"));
+    if title.chars().count() > MAX_TITLE {
+        return Err(AppError::bad_request(format!(
+            "标题过长（最多 {MAX_TITLE} 字）"
+        )));
+    }
+    let description = input.description.trim();
+    if description.chars().count() > MAX_DESCRIPTION {
+        return Err(AppError::bad_request(format!(
+            "简介过长（最多 {MAX_DESCRIPTION} 字）"
+        )));
     }
     if input.date.trim().is_empty() {
         return Err(AppError::bad_request("日期不能为空"));
     }
-    if input.content.trim().is_empty() {
+    let content = input.content.trim();
+    if content.is_empty() {
         return Err(AppError::bad_request("正文不能为空"));
     }
-    normalize_date(&input.date)?;
-    Ok(())
+    if content.chars().count() > MAX_CONTENT || content.len() > 200_000 {
+        // sanitize_html 会丢弃超过字节上限的输入，这里提前给出明确错误而不是存成空串
+        return Err(AppError::bad_request(format!(
+            "正文过长（最多 {MAX_CONTENT} 字）"
+        )));
+    }
+    let date = normalize_date(&input.date)?;
+
+    // Markdown 原样保留，HTML 标签/脚本在入库前剥离
+    let clean = CleanNews {
+        slug: slug.to_string(),
+        title: sanitize_html(title),
+        description: sanitize_html(description),
+        date,
+        content: sanitize_html(content),
+    };
+    if clean.content.trim().is_empty() {
+        return Err(AppError::bad_request("正文不能为空"));
+    }
+    Ok(clean)
 }
 
 /// 日期统一为 YYYY-MM-DD（列表按 date 字符串排序，格式必须一致）
@@ -147,8 +190,9 @@ async fn admin_create(
     _admin: AdminUser,
     Json(input): Json<NewsInput>,
 ) -> ApiResult<Json<Value>> {
-    validate(&input)?;
-    let slug = input.slug.trim().to_string();
+    let clean = validate(&input)?;
+    let published = input.published.unwrap_or(true);
+    let slug = clean.slug.clone();
     let exists = run_db(&state.pool, move |conn| {
         news::table
             .filter(news::slug.eq(slug))
@@ -161,17 +205,16 @@ async fn admin_create(
         return Err(AppError::conflict("该 slug 已存在"));
     }
 
-    let date = normalize_date(&input.date)?;
     let now = Utc::now().naive_utc();
     let created = run_db(&state.pool, move |conn| {
         diesel::insert_into(news::table)
             .values((
-                news::slug.eq(input.slug.trim()),
-                news::title.eq(input.title.trim()),
-                news::description.eq(input.description.trim()),
-                news::date.eq(date),
-                news::content.eq(&input.content),
-                news::published.eq(input.published.unwrap_or(true)),
+                news::slug.eq(&clean.slug),
+                news::title.eq(&clean.title),
+                news::description.eq(&clean.description),
+                news::date.eq(&clean.date),
+                news::content.eq(&clean.content),
+                news::published.eq(published),
                 news::created_at.eq(now),
                 news::updated_at.eq(now),
             ))
@@ -190,8 +233,8 @@ async fn admin_update(
     Path(id): Path<i32>,
     Json(input): Json<NewsInput>,
 ) -> ApiResult<Json<Value>> {
-    validate(&input)?;
-    let date = normalize_date(&input.date)?;
+    let clean = validate(&input)?;
+    let published = input.published;
     let now = Utc::now().naive_utc();
     let updated = run_db(&state.pool, move |conn| {
         let existing = news::table
@@ -201,9 +244,8 @@ async fn admin_update(
             .map_err(AppError::from)?
             .ok_or_else(|| AppError::not_found("资讯不存在"))?;
 
-        let slug = input.slug.trim().to_string();
         let conflict = news::table
-            .filter(news::slug.eq(&slug))
+            .filter(news::slug.eq(&clean.slug))
             .filter(news::id.ne(id))
             .first::<News>(conn)
             .optional()
@@ -214,12 +256,12 @@ async fn admin_update(
 
         diesel::update(news::table.find(id))
             .set((
-                news::slug.eq(slug),
-                news::title.eq(input.title.trim()),
-                news::description.eq(input.description.trim()),
-                news::date.eq(date),
-                news::content.eq(&input.content),
-                news::published.eq(input.published.unwrap_or(existing.published)),
+                news::slug.eq(&clean.slug),
+                news::title.eq(&clean.title),
+                news::description.eq(&clean.description),
+                news::date.eq(&clean.date),
+                news::content.eq(&clean.content),
+                news::published.eq(published.unwrap_or(existing.published)),
                 news::updated_at.eq(now),
             ))
             .get_result::<News>(conn)

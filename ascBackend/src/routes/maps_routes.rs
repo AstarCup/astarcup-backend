@@ -1,7 +1,7 @@
 // 选图系统路由（合并原 map-selections、bulk-approve、map-ratings、batch-comments）
 //
 //   GET    /api/map-selections?season=&category=&approved=&padding=   选图列表（approved=true 公开）
-//   POST   /api/map-selections                                        添加选图（URL 或自定图池）
+//   POST   /api/map-selections                                        添加选图（管理员，URL 或自定图池）
 //   PATCH  /api/map-selections/{id}                                   更新选图
 //   DELETE /api/map-selections/{id}                                   删除选图
 //   POST   /api/map-selections/bulk-approve                           批量过审
@@ -16,6 +16,7 @@ use diesel::prelude::*;
 use serde_json::{Value, json};
 
 use crate::db::run_db;
+use crate::enums::UserGroup;
 use crate::error::{ApiResult, AppError, ok, ok_msg};
 use crate::models::{MapComment, MapSelection};
 use crate::schema::{map_comments, map_selections, users};
@@ -128,16 +129,28 @@ async fn list_selections(
     session: Option<crate::auth::SessionUser>,
 ) -> ApiResult<Json<Value>> {
     let approved_only = q.approved.as_deref() == Some("true");
-    if !approved_only && session.is_none() {
-        return Err(AppError::bad_request("缺少osu ID"));
-    }
     if !approved_only {
-        // 非公开访问需要管理员权限（原版 verifyMapSelectionAuth/verifyReplayAuth 均为管理员）
-        let osu_id = &session
+        // 非公开访问需要管理员权限：身份来自 SessionUser（JWT），
+        // 直接用会话 osuId 查库确认 userGroup，不再走信任字符串的 require_map_access。
+        let osu_id = session
             .as_ref()
             .ok_or_else(|| AppError::bad_request("缺少osu ID"))?
-            .osu_id;
-        crate::permissions::require_map_access(&state, osu_id).await?;
+            .osu_id
+            .clone();
+        let is_admin = run_db(&state.pool, move |conn| {
+            users::table
+                .filter(users::osu_id.eq(&osu_id))
+                .select(users::user_group)
+                .first::<UserGroup>(conn)
+                .optional()
+                .map_err(AppError::from)
+        })
+        .await?
+        .map(|g| g == UserGroup::Admin)
+        .unwrap_or(false);
+        if !is_admin {
+            return Err(AppError::forbidden("您没有权限访问选图系统"));
+        }
     }
 
     let season = q.season.unwrap_or_else(|| "s1".into());
@@ -191,8 +204,7 @@ struct AddSelectionBody {
     comment: Option<String>,
     #[serde(default)]
     approved: Option<bool>,
-    #[serde(rename = "selectedBy")]
-    selected_by: String,
+    // 不再接收 selectedBy 作为身份；selected_by 一律取 AdminUser 的 osuId。
     #[serde(rename = "season", default)]
     season: Option<String>,
     #[serde(rename = "category", default)]
@@ -244,12 +256,12 @@ struct AddSelectionBody {
 
 async fn add_selection(
     State(state): State<AppState>,
+    _admin: crate::auth::AdminUser,
     Json(body): Json<AddSelectionBody>,
 ) -> ApiResult<Json<Value>> {
-    if body.selected_by.is_empty() {
-        return Err(AppError::bad_request("缺少必要参数：selectedBy"));
-    }
-    crate::permissions::require_map_access(&state, &body.selected_by).await?;
+    // 授权来自 AdminUser（JWT + 查库确认管理员），selectedBy 不再作为身份来源。
+    // 仍写入 selectedBy 字段以保留响应形状，但值强制覆盖为当前管理员 osuId。
+    let selected_by = _admin.osu_id.clone();
 
     let now = Utc::now().naive_utc();
     let mod_group = body.mod_group.clone().unwrap_or_else(|| "NM".into());
@@ -297,7 +309,7 @@ async fn add_selection(
             "modRawJson": mod_raw_json.clone(),
             "modPosition": body.mod_position.unwrap_or(1),
             "comment": body.comment.clone().unwrap_or_default(),
-            "selectedBy": body.selected_by,
+            "selectedBy": selected_by.clone(),
             "season": body.season.clone().unwrap_or_else(|| "s1".into()),
             "category": body.category.clone().unwrap_or_else(|| "qualification".into()),
             "url": body.url.clone().unwrap_or_else(|| format!("custom://pool/{final_bid}")),
@@ -368,7 +380,7 @@ async fn add_selection(
             "modRawJson": mod_raw_json.clone(),
             "modPosition": body.mod_position.unwrap_or(1),
             "comment": body.comment.clone().unwrap_or_default(),
-            "selectedBy": body.selected_by,
+            "selectedBy": selected_by.clone(),
             "season": body.season.clone().unwrap_or_else(|| "s1".into()),
             "category": body.category.clone().unwrap_or_else(|| "qualification".into()),
             "url": beatmap["url"],
@@ -666,6 +678,12 @@ async fn bulk_approve(
     if body.selection_ids.is_empty() {
         return Err(AppError::bad_request("缺少必要参数：selectionIds"));
     }
+    if body.selection_ids.len() > 100 {
+        return Err(crate::security::safe_input_error(
+            "selectionIds",
+            &format!("数量 {} 超过上限 100", body.selection_ids.len()),
+        ));
+    }
     let ids: Vec<i32> = body
         .selection_ids
         .iter()
@@ -710,9 +728,16 @@ async fn get_comments(
             .filter_map(|s| s.trim().parse::<i64>().ok())
             .filter(|v| *v > 0)
             .filter_map(|v| i32::try_from(v).ok())
+            .take(101)
             .collect();
         if ids.is_empty() {
             return Err(AppError::bad_request("无效的mapSelectionIds参数"));
+        }
+        if ids.len() > 100 {
+            return Err(crate::security::safe_input_error(
+                "mapSelectionIds",
+                &format!("数量超过上限 100（收到 {}）", ids.len()),
+            ));
         }
         let rows = run_db(&state.pool, move |conn| {
             map_comments::table
@@ -762,7 +787,11 @@ async fn add_comment(
     Path(map_selection_id): Path<i32>,
     Json(body): Json<AddCommentBody>,
 ) -> ApiResult<Json<Value>> {
-    if body.comment.trim().is_empty() {
+    // 身份由 SessionUser 保证；先限长再消毒，消毒后为空则拒绝入库（防存储型 XSS）。
+    let raw = crate::security::truncate(body.comment.trim(), 500);
+    let clean = crate::security::sanitize_html(&raw);
+    let clean = crate::security::truncate(&clean, 500);
+    if clean.trim().is_empty() {
         return Err(AppError::bad_request("评论不能为空"));
     }
     run_db(&state.pool, move |conn| {
@@ -773,7 +802,7 @@ async fn add_comment(
                 map_comments::user_id.eq(&user.osu_id),
                 map_comments::username.eq(&user.username),
                 map_comments::avatar_url.eq(user.avatar_url.clone()),
-                map_comments::comment.eq(body.comment.trim().to_string()),
+                map_comments::comment.eq(clean),
                 map_comments::created_at.eq(now),
                 map_comments::updated_at.eq(now),
             ))
@@ -789,9 +818,21 @@ async fn delete_comment(
     user: crate::auth::SessionUser,
     Path(id): Path<i32>,
 ) -> ApiResult<Json<Value>> {
-    // 这里仅用 admin 身份决定删除范围（管理员可删任意评论，普通用户仅能删自己的），并非拒绝访问。
-    let is_admin = crate::permissions::is_admin_osu(&state, &user.osu_id).await?;
+    // 这里仅用会话身份决定删除范围（管理员可删任意评论，普通用户仅能删自己的），并非拒绝访问。
+    // osuId 来自 SessionUser（JWT 已验证），直接查库确认 userGroup，不依赖 permissions 的字符串判定。
     let osu_id = user.osu_id.clone();
+    let group_lookup_id = osu_id.clone();
+    let is_admin = run_db(&state.pool, move |conn| {
+        users::table
+            .filter(users::osu_id.eq(&group_lookup_id))
+            .select(users::user_group)
+            .first::<UserGroup>(conn)
+            .optional()
+            .map_err(AppError::from)
+    })
+    .await?
+    .map(|g| g == UserGroup::Admin)
+    .unwrap_or(false);
     let n = if is_admin {
         run_db(&state.pool, move |conn| {
             diesel::delete(map_comments::table.filter(map_comments::id.eq(id)))

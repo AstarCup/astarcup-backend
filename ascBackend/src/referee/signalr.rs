@@ -25,11 +25,84 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async_tls_with_config};
 
 use crate::auth::url_encode;
+use crate::security::redact_secrets;
 
 const ARG_SEP: char = '\u{001e}';
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 校验裁判 hub 基址：仅允许官方 `spectator.ppy.sh` 或配置中显式指定的 HTTPS 主机。
+/// 地址只来自服务端配置（不是用户输入），但仍强制 https、拒绝 userinfo / query / fragment /
+/// 非法端口，避免令牌被发往任意主机或被代理日志连同查询串一起记录。
+/// 返回去掉尾部斜杠的规范化地址，negotiate 与 WebSocket 共用。
+pub(crate) fn validate_spectator_base(base: &str) -> Result<String, String> {
+    let base = base.trim();
+    if base.is_empty() {
+        return Err("裁判服务器地址未配置".to_string());
+    }
+    if !base.starts_with("https://") {
+        return Err("裁判服务器地址必须使用 https://（禁止明文 http://）".to_string());
+    }
+    if base.contains('?') || base.contains('#') || base.contains('@') {
+        return Err("裁判服务器地址包含非法字符（userinfo/query/fragment）".to_string());
+    }
+    let authority = base["https://".len()..]
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let host = if authority.starts_with('[') {
+        let end = authority
+            .find(']')
+            .ok_or_else(|| "裁判服务器地址 IPv6 主机缺少 ]".to_string())?;
+        let host = &authority[..=end];
+        match &authority[end + 1..] {
+            "" => {}
+            rest => {
+                let port = rest
+                    .strip_prefix(':')
+                    .ok_or_else(|| "裁判服务器地址主机非法".to_string())?;
+                if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                    return Err("裁判服务器地址端口无效".to_string());
+                }
+            }
+        }
+        host
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => {
+                if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+                    return Err("裁判服务器地址端口无效".to_string());
+                }
+                h
+            }
+            None => authority,
+        }
+    };
+    if host.is_empty() {
+        return Err("裁判服务器地址缺少主机名".to_string());
+    }
+    let host_ok = if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        !inner.is_empty() && inner.chars().all(|c| c.is_ascii_hexdigit() || c == ':')
+    } else {
+        host.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    if !host_ok {
+        return Err("裁判服务器地址主机名非法".to_string());
+    }
+    Ok(base.trim_end_matches('/').to_string())
+}
+
+/// WS 相关报错可能回显带 `?id=<connectionToken>` 的完整 URL：
+/// 在通用脱敏之上再屏蔽 SignalR 的临时 connectionToken。
+fn redact_ws(input: &str) -> String {
+    let s = redact_secrets(input);
+    match regex::Regex::new(r#"(?i)([?&]id=)[^&\s"']+"#) {
+        Ok(re) => re.replace_all(&s, "$1<redacted>").to_string(),
+        Err(_) => s,
+    }
+}
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
@@ -82,6 +155,9 @@ pub async fn connect(
     token: &str,
     events: broadcast::Sender<(String, Value)>,
 ) -> Result<(Arc<SignalRConnection>, tokio::task::JoinHandle<()>), String> {
+    // 0. 主机白名单校验：只接受官方域名或配置中显式指定的 https 主机（禁止任意 host）。
+    //    必须在任何请求发出前完成，避免把 Bearer 令牌发往被篡改的地址。
+    let http_base = validate_spectator_base(http_base)?;
     // 1. negotiate 换取 connectionToken
     let negotiate_url = format!("{http_base}{hub_path}/negotiate?negotiateVersion=1");
     // 代理：环境变量 / Windows 系统代理（另见 crate::proxy）
@@ -94,10 +170,15 @@ pub async fn connect(
     )
     .await
     .map_err(|_| {
-        "negotiate 超时（网络不可达？可设置 HTTPS_PROXY 代理或 SPECTATOR_BASE 覆盖地址）"
+        "negotiate 超时（网络不可达？可设置 HTTPS_PROXY 代理或 SPECTATOR_BASE 配置可信 https 反代）"
             .to_string()
     })?
-    .map_err(|e| format!("negotiate 请求失败: {e}"))?;
+    .map_err(|e| {
+        format!(
+            "negotiate 请求失败: {}",
+            redact_secrets(&e.to_string())
+        )
+    })?;
     if !resp.status().is_success() {
         return Err(format!("negotiate 被拒绝: HTTP {}", resp.status()));
     }
@@ -110,26 +191,27 @@ pub async fn connect(
         .or_else(|| body["token"].as_str())
         .ok_or_else(|| "negotiate 响应缺少 connectionToken".to_string())?;
 
-    // 2. WebSocket 连接（SignalR 对 WS 同时接受 access_token 查询参数与 Authorization 头）
-    let ws_base = http_base
-        .replacen("https://", "wss://", 1)
-        .replacen("http://", "ws://", 1);
-    let ws_url = format!(
-        "{ws_base}{hub_path}?id={}&access_token={}",
-        url_encode(conn_token),
-        url_encode(token)
+    // 2. WebSocket 连接：令牌只走 Authorization: Bearer 头，绝不拼进 query string
+    //    （URL/查询串会被反向代理、浏览器和日志系统记录）。URL 里只保留 SignalR 的
+    //    connectionToken（id=），它是本次握手的临时标识，不是 osu! 授权令牌。
+    let ws_base = http_base.replacen("https://", "wss://", 1);
+    let ws_url = format!("{ws_base}{hub_path}?id={}", url_encode(conn_token));
+    tracing::debug!(
+        "referee: negotiate 成功，准备建立 WebSocket: {ws_base}{hub_path}（token 仅经 Authorization 头传递）"
     );
-    tracing::debug!("referee: negotiate 成功，准备建立 WebSocket: {ws_base}{hub_path}");
-    let mut request = ws_url
-        .as_str()
-        .into_client_request()
-        .map_err(|e| format!("构造 WebSocket 请求失败: {e}"))?;
-    if let Ok(v) = HeaderValue::from_str(&format!("Bearer {token}")) {
-        request.headers_mut().insert("Authorization", v);
-    }
     if !ws_url.starts_with("wss://") {
-        return Err("仅支持 wss://（SPECTATOR_BASE 请用 https:// 开头）".to_string());
+        return Err("仅支持 wss://（SPECTATOR_BASE 必须配置为 https://）".to_string());
     }
+    let mut request = ws_url.as_str().into_client_request().map_err(|e| {
+        tracing::warn!(
+            "referee: 构造 WebSocket 请求失败: {}",
+            redact_ws(&e.to_string())
+        );
+        "构造 WebSocket 请求失败（详情见服务端日志）".to_string()
+    })?;
+    let auth = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| "Authorization 头构造失败（token 含非法字符）".to_string())?;
+    request.headers_mut().insert("Authorization", auth);
     // 先建 TCP（支持 HTTP 代理 CONNECT 隧道），再在其上做 TLS + WS 握手
     let host_port = ws_url
         .trim_start_matches("wss://")
@@ -151,7 +233,14 @@ pub async fn connect(
     )
     .await
     .map_err(|_| "WebSocket 握手超时".to_string())?
-    .map_err(|e| format!("WebSocket 连接失败: {e}"))?;
+    .map_err(|e| {
+        // tungstenite 的报错可能回显完整请求 URL（含 id=<connectionToken>），只写脱敏日志
+        tracing::warn!(
+            "referee: WebSocket 连接失败: {}",
+            redact_ws(&e.to_string())
+        );
+        "WebSocket 连接失败（详情见服务端日志）".to_string()
+    })?;
     tracing::debug!("referee: WebSocket 已建立，开始 SignalR 握手");
 
     // 3. SignalR 握手
@@ -165,12 +254,17 @@ pub async fn connect(
         .map_err(|_| "握手超时".to_string())?;
     let hs_text = match handshake {
         Some(Ok(Message::Text(t))) => t.to_string(),
-        other => return Err(format!("握手应答异常: {other:?}")),
+        other => {
+            return Err(format!(
+                "握手应答异常: {}",
+                redact_secrets(&format!("{other:?}"))
+            ));
+        }
     };
     let hs_body = hs_text.split(ARG_SEP).next().unwrap_or("").to_string();
     let hs_json: Value = serde_json::from_str(&hs_body).unwrap_or(Value::Null);
     if let Some(err) = hs_json["error"].as_str() {
-        return Err(format!("握手被拒绝: {err}"));
+        return Err(format!("握手被拒绝: {}", redact_secrets(err)));
     }
     tracing::debug!("referee: SignalR 握手完成");
 

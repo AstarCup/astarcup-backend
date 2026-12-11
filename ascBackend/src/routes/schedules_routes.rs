@@ -28,6 +28,16 @@ pub fn router() -> Router<AppState> {
         )
 }
 
+/// 消息文本中的插值字段：先限长再做 HTML 转义，避免注入/刷屏。
+fn message_part(raw: &str, max: usize) -> String {
+    let s = crate::security::truncate(raw.trim(), max);
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 // ============ GET /api/schedules ============
 
 #[derive(serde::Deserialize)]
@@ -304,10 +314,14 @@ pub(crate) async fn notify_booking(
     .await?;
 
     let now = Utc::now().naive_utc();
-    let content = format!(
+    let raw_content = format!(
         "{} 预约了与你的对战。房间：{}（{}）。请确认是否接受。",
-        player_username, room.room_name, room.match_time
+        message_part(player_username, 60),
+        message_part(&room.room_name, 120),
+        room.match_time
     );
+    // 消息体会在前端渲染：总长封顶 + HTML 消毒后入库
+    let content = crate::security::sanitize_html(&crate::security::truncate(&raw_content, 2_000));
     let sender_osu_id = player_osu_id.to_string();
     let sender_username = player_username.to_string();
     let receiver_osu_id = opponent_id.clone();

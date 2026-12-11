@@ -76,7 +76,17 @@ async fn admin_upsert(
         .ok_or_else(|| {
             AppError::bad_request("赛季 ID 只能包含字母、数字、中划线或下划线（最长 32 位）")
         })?;
-    if input.content.trim().is_empty() {
+    let content = input.content.trim();
+    if content.is_empty() {
+        return Err(AppError::bad_request("规则内容不能为空"));
+    }
+    // 同时限制字节数：sanitize_html 会丢弃超字节上限的输入，提前拒绝以免存成空串
+    if content.chars().count() > 200_000 || content.len() > 200_000 {
+        return Err(AppError::bad_request("规则内容过长（最多 200000 字）"));
+    }
+    // Markdown 原样保留，HTML 标签/脚本在入库前剥离
+    let content = crate::security::sanitize_html(content);
+    if content.trim().is_empty() {
         return Err(AppError::bad_request("规则内容不能为空"));
     }
 
@@ -91,7 +101,7 @@ async fn admin_upsert(
         if existing.is_some() {
             diesel::update(season_rules::table.filter(season_rules::season.eq(&season)))
                 .set((
-                    season_rules::content.eq(&input.content),
+                    season_rules::content.eq(&content),
                     season_rules::updated_at.eq(now),
                 ))
                 .execute(conn)
@@ -100,7 +110,7 @@ async fn admin_upsert(
             diesel::insert_into(season_rules::table)
                 .values((
                     season_rules::season.eq(&season),
-                    season_rules::content.eq(&input.content),
+                    season_rules::content.eq(&content),
                     season_rules::updated_at.eq(now),
                 ))
                 .execute(conn)

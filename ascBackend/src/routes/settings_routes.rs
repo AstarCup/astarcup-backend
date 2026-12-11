@@ -83,11 +83,37 @@ async fn update_settings(
     let pairs: Vec<(String, String)> = map
         .iter()
         .filter(|(_, v)| !v.is_null())
-        .map(|(k, v)| match v {
-            Value::String(s) => (k.clone(), s.clone()),
-            other => (k.clone(), other.to_string()),
+        .map(|(k, v)| {
+            if k.len() > 200 {
+                return Err(AppError::bad_request(format!(
+                    "设置项名称过长：{}",
+                    crate::security::truncate(k, 40)
+                )));
+            }
+            let raw = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            // rules 与赛季规则同源（长 Markdown），单独按正文上限；名称按标题上限；其余设置值 ≤2000
+            let max = match k.as_str() {
+                "rules" => 200_000,
+                "tournament_name" => 300,
+                _ => 2_000,
+            };
+            // 额外限制字节数：sanitize_html 对超 200KB 输入会返回空串，提前拒绝
+            if raw.chars().count() > max || (k.as_str() == "rules" && raw.len() > 200_000) {
+                return Err(AppError::bad_request(format!(
+                    "设置项 {k} 的值过长（最多 {max} 字）"
+                )));
+            }
+            let value = if matches!(k.as_str(), "rules" | "tournament_name") {
+                crate::security::sanitize_html(&raw)
+            } else {
+                raw
+            };
+            Ok((k.clone(), value))
         })
-        .collect();
+        .collect::<Result<Vec<_>, AppError>>()?;
     if pairs.is_empty() {
         return Err(AppError::bad_request("没有要更新的设置"));
     }

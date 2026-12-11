@@ -88,3 +88,16 @@ pub fn ok(data: serde_json::Value) -> Json<serde_json::Value> {
 pub fn ok_msg(message: &str, data: serde_json::Value) -> Json<serde_json::Value> {
     Json(json!({ "success": true, "message": message, "data": data }))
 }
+
+/// 构造内部错误（供工具模块使用）
+pub fn internal(msg: impl Into<String>) -> AppError {
+    AppError::internal(msg)
+}
+
+/// 上游错误的客户端安全表示：只暴露状态码，原文仅写服务端日志。
+pub fn upstream(label: &str, status: axum::http::StatusCode) -> AppError {
+    AppError::new(
+        status,
+        format!("{label} 请求失败（HTTP {}）", status.as_u16()),
+    )
+}
