@@ -217,6 +217,27 @@ async fn main() {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await
     .unwrap();
+}
+
+/// 收到 SIGTERM（systemctl restart/stop）或 Ctrl+C 时停止接收新连接，
+/// 让在途请求处理完成后再退出，减少部署时的 502/连接重置。
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("注册 SIGTERM 处理失败");
+        let mut int = signal(SignalKind::interrupt()).expect("注册 SIGINT 处理失败");
+        tokio::select! {
+            _ = term.recv() => tracing::info!("收到 SIGTERM，优雅退出"),
+            _ = int.recv() => tracing::info!("收到 SIGINT，优雅退出"),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("收到 Ctrl+C，优雅退出");
+    }
 }

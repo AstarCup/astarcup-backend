@@ -51,6 +51,12 @@ jobs:
       - name: Build release
         run: cargo build --release --manifest-path ascBackend/Cargo.toml
 
+      # 压缩后再传：release 二进制通常能压到原来的 1/3~1/5，显著缩短 scp 时间
+      - name: Compress binary
+        run: |
+          gzip -9 -c ascBackend/target/release/ascBackend > /tmp/ascBackend.new.gz
+          ls -lh ascBackend/target/release/ascBackend /tmp/ascBackend.new.gz
+
       - name: Warn if SSH not configured
         if: env.SSH_HOST == '' || env.SSH_USER == '' || env.SSH_KEY == ''
         run: echo "::warning::SSH secrets (SSH_HOST / SSH_USER / SSH_PRIVATE_KEY) 未配置，跳过自动部署。请在仓库 Settings → Secrets and variables → Actions 中配置。"
@@ -68,9 +74,9 @@ jobs:
           chmod 600 "$HOME/.ssh/deploy_key"
           SSH_COMMON="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i $HOME/.ssh/deploy_key"
 
-          # 1) 上传二进制
-          echo "== scp upload =="
-          scp $SSH_COMMON -P "$SSH_PORT" ascBackend/target/release/ascBackend "${SSH_USER}@${SSH_HOST}:/tmp/ascBackend.new"
+          # 1) 上传压缩后的二进制（解压在远端做，传的都是 .gz）
+          echo "== scp upload (gzip) =="
+          scp $SSH_COMMON -P "$SSH_PORT" /tmp/ascBackend.new.gz "${SSH_USER}@${SSH_HOST}:/tmp/ascBackend.new.gz"
 
           # 2) 服务器安装 + systemd 重启
           echo "== remote install =="
@@ -82,15 +88,14 @@ jobs:
           APP_PORT='${APP_PORT}'
           UNIT_NAME='${UNIT_NAME}'
 
-          echo "== 安装二进制到 \${DEPLOY_PATH} =="
+          echo "== 解压并安装二进制到 \${DEPLOY_PATH} =="
           mkdir -p "\${DEPLOY_PATH}"
+          gzip -dc /tmp/ascBackend.new.gz > /tmp/ascBackend.new
           chmod +x /tmp/ascBackend.new
+          # 同盘原子替换：重启前旧进程仍在跑旧 inode，不会出现半截二进制
           mv -f /tmp/ascBackend.new "\${DEPLOY_PATH}/\${BINARY_NAME}"
           chmod +x "\${DEPLOY_PATH}/\${BINARY_NAME}"
-
-          echo "== 停旧进程 =="
-          pkill -f "^\./\${BINARY_NAME}" 2>/dev/null || true
-          pkill -f "\${BINARY_NAME}" 2>/dev/null || true
+          rm -f /tmp/ascBackend.new.gz
 
           echo "== 写入 systemd unit =="
           cat > /etc/systemd/system/\${UNIT_NAME}.service <<UNIT_EOF

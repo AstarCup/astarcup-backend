@@ -41,3 +41,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
 rosu-pp = { git = "https://github.com/Apeuriox/rosu-pp", branch = "pp-rework-202607" }
+
+# 部署体积优化：去掉符号表、开启薄 LTO，release 二进制显著变小，上传更快
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
