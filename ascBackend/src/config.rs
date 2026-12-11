@@ -64,6 +64,10 @@ impl Config {
         if jwt_secret.len() < 32 {
             panic!("JWT_SECRET 太短：至少需要 32 字符的随机密钥");
         }
+        let frontend_url = env_or("FRONTEND_URL", "http://localhost:3000");
+        // Secure cookie 在 HTTP 页面上会被浏览器丢弃，导致 OAuth state/会话 cookie 失效；
+        // 默认跟随 FRONTEND_URL 的协议，仅在显式配置 COOKIE_SECURE 时覆盖。
+        let cookie_secure_default = frontend_url.trim_start().to_ascii_lowercase().starts_with("https://");
         Config {
             port: env_or("PORT", "4000").parse().unwrap_or(4000),
             database_url: env_or("DATABASE_URL", ""),
@@ -72,11 +76,11 @@ impl Config {
                 .map(|s| s.trim().trim_end_matches('/').to_string())
                 .filter(|s| !s.is_empty())
                 .collect(),
-            frontend_url: env_or("FRONTEND_URL", "http://localhost:3000"),
+            frontend_url,
             jwt_secret: jwt_secret.clone(),
             jwt_expire_days: env_or("JWT_EXPIRE_DAYS", "7").parse().unwrap_or(7),
             cookie_domain: env_or("COOKIE_DOMAIN", ""),
-            cookie_secure: env_bool("COOKIE_SECURE", true),
+            cookie_secure: env_bool("COOKIE_SECURE", cookie_secure_default),
             osu_client_id: env_or("OSU_CLIENT_ID", ""),
             osu_client_secret: env_or("OSU_CLIENT_SECRET", ""),
             osu_redirect_uri: env_or(

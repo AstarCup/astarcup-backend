@@ -24,7 +24,8 @@ pub const JWT_AUDIENCE: &str = "astracup-web";
 
 /// 未配置 Cookie Domain 时使用 `__Host-` 前缀（强制 Secure + Path=/ + 无 Domain）
 pub fn cookie_name(cfg: &Config) -> &str {
-    if cfg.cookie_domain.is_empty() {
+    // __Host- 前缀强制要求 Secure + Path=/ + 无 Domain；HTTP 环境必须回退到普通名称
+    if cfg.cookie_secure && cfg.cookie_domain.is_empty() {
         HOST_COOKIE
     } else {
         SESSION_COOKIE
